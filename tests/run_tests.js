@@ -5059,6 +5059,8 @@ runTest('WF5 PDF scorecard generation processes multi-student batches, reassocia
         require
       );
       state['Render Branded Scorecard HTML'] = renderOut;
+      // Match the actual n8n node name used by wf5-pair-pdf when resolving paired HTML items.
+      state['Expand Rendered HTML'] = renderOut;
 
       const allRenderedOk = renderOut.length > 0 && renderOut.every((i) => i.json._render_ok === true);
       if (allRenderedOk) {
