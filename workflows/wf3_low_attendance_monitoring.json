@@ -11,7 +11,10 @@
       "name": "Workflow Documentation",
       "type": "n8n-nodes-base.stickyNote",
       "typeVersion": 1,
-      "position": [140, 40]
+      "position": [
+        140,
+        40
+      ]
     },
     {
       "parameters": {},
@@ -19,7 +22,10 @@
       "name": "Execute Workflow Trigger",
       "type": "n8n-nodes-base.executeWorkflowTrigger",
       "typeVersion": 1.1,
-      "position": [140, 280]
+      "position": [
+        140,
+        280
+      ]
     },
     {
       "parameters": {
@@ -36,12 +42,15 @@
       "name": "Daily 8 PM Reconciliation Schedule",
       "type": "n8n-nodes-base.scheduleTrigger",
       "typeVersion": 1.2,
-      "position": [140, 460]
+      "position": [
+        140,
+        460
+      ]
     },
     {
       "parameters": {
         "operation": "executeQuery",
-        "query": "WITH policy AS (\n  SELECT config_value, TRUE AS config_found FROM phase2_config WHERE config_key = 'attendance_policy' LIMIT 1\n), cfg AS (\n  SELECT\n    COALESCE(p.config_found, FALSE) AS policy_configured,\n    NOT COALESCE(p.config_found, FALSE) AS policy_fallback_used,\n    COALESCE((p.config_value->>'exclude_excused_from_denominator')::boolean, true) AS exclude_excused,\n    COALESCE((p.config_value->>'low_attendance_threshold_pct')::numeric, 80) AS threshold_pct,\n    COALESCE(NULLIF(TRIM(p.config_value->>'low_attendance_scope'), ''), 'subject_wise') AS scope,\n    COALESCE((p.config_value->>'require_explicit_enrolment_date')::boolean, true) AS require_enrolment\n  FROM (SELECT 1) d\n  LEFT JOIN policy p ON TRUE\n), dedup_stu_subjects AS (\n  SELECT DISTINCT\n    UPPER(TRIM(s.roll_no)) AS ia_number,\n    s.name AS student_name,\n    NULLIF(TRIM(COALESCE(s.class, '')), '') AS raw_class,\n    NULLIF(TRIM(COALESCE(s.board, '')), '') AS raw_board,\n    NULLIF(TRIM(COALESCE(s.batch, '')), '') AS raw_batch,\n    sub.subject_id,\n    NULLIF(TRIM(BOTH '_' FROM UPPER(REGEXP_REPLACE(TRIM(COALESCE(sub.subject_name, '')), '[^A-Za-z0-9]+', '_', 'g'))), '') AS subject_code\n  FROM students s\n  JOIN student_subjects ss ON UPPER(TRIM(ss.roll_no)) = UPPER(TRIM(s.roll_no))\n  JOIN subjects sub ON sub.subject_id = ss.subject_id\n  WHERE ($1::varchar IS NULL OR UPPER(TRIM(s.roll_no)) = UPPER(TRIM($1)))\n), normalized_stu_subjects AS (\n  SELECT\n    d.ia_number,\n    d.student_name,\n    d.subject_id,\n    d.subject_code,\n    NULLIF(TRIM(BOTH '_' FROM UPPER(REGEXP_REPLACE(COALESCE(d.raw_class, ''), '[^A-Za-z0-9]+', '_', 'g'))), '') AS norm_class,\n    NULLIF(\n      TRIM(BOTH '_' FROM UPPER(REGEXP_REPLACE(\n        CASE LOWER(REGEXP_REPLACE(COALESCE(d.raw_board, ''), '\\s+', ' ', 'g'))\n          WHEN 'cbse' THEN 'CBSE'\n          WHEN 'icse' THEN 'ICSE'\n          WHEN 'isc' THEN 'ISC'\n          WHEN 'state board' THEN 'State Board'\n          WHEN 'stateboard' THEN 'State Board'\n          WHEN 'state' THEN 'State Board'\n          WHEN '' THEN ''\n          ELSE REGEXP_REPLACE(d.raw_board, '\\s+', ' ', 'g')\n        END,\n        '[^A-Za-z0-9]+', '_', 'g'\n      ))),\n      ''\n    ) AS norm_board,\n    CASE LOWER(REGEXP_REPLACE(COALESCE(d.raw_batch, ''), '\\s+', ' ', 'g'))\n      WHEN 'regular batch' THEN 'REG'\n      WHEN 'regular' THEN 'REG'\n      WHEN 'test batch' THEN 'TST'\n      WHEN 'weekend batch' THEN 'WKD'\n      WHEN '' THEN NULL\n      ELSE NULLIF(TRIM(BOTH '_' FROM UPPER(REGEXP_REPLACE(d.raw_batch, '[^A-Za-z0-9]+', '_', 'g'))), '')\n    END AS norm_batch\n  FROM dedup_stu_subjects d\n), enrolment_dedup AS (\n  SELECT\n    UPPER(TRIM(enr.ia_number)) AS ia_number,\n    enr.subject_id,\n    MAX(enr.enrolled_from) AS enrolled_from\n  FROM phase2_student_subject_enrolments enr\n  WHERE enr.is_active = TRUE\n  GROUP BY UPPER(TRIM(enr.ia_number)), enr.subject_id\n), classified_subjects AS (\n  SELECT\n    n.ia_number,\n    n.student_name,\n    n.subject_id,\n    n.subject_code,\n    CASE\n      WHEN n.norm_class IS NOT NULL AND n.norm_board IS NOT NULL AND n.norm_batch IS NOT NULL\n      THEN n.norm_class || '-' || n.norm_board || '-' || n.norm_batch\n      ELSE NULL\n    END AS batch_code,\n    ed.enrolled_from,\n    cfg.policy_configured,\n    cfg.policy_fallback_used,\n    cfg.scope,\n    cfg.threshold_pct,\n    cfg.exclude_excused,\n    cfg.require_enrolment,\n    ARRAY_REMOVE(ARRAY[\n      CASE WHEN n.norm_class IS NULL THEN 'class' END,\n      CASE WHEN n.norm_board IS NULL THEN 'board' END,\n      CASE WHEN n.norm_batch IS NULL THEN 'batch' END,\n      CASE WHEN cfg.require_enrolment AND ed.enrolled_from IS NULL THEN 'enrolled_from' END\n    ], NULL) AS missing_fields,\n    CASE\n      WHEN n.norm_class IS NULL OR n.norm_board IS NULL OR n.norm_batch IS NULL THEN 'EXCLUDED_DATA_QUALITY'\n      WHEN cfg.require_enrolment AND ed.enrolled_from IS NULL THEN 'EXCLUDED_MISSING_ENROLMENT'\n      ELSE 'EVALUATED'\n    END AS record_status,\n    CASE\n      WHEN n.norm_class IS NULL OR n.norm_board IS NULL OR n.norm_batch IS NULL THEN 'MISSING_OR_INVALID_BATCH_MAPPING'\n      WHEN cfg.require_enrolment AND ed.enrolled_from IS NULL THEN 'MISSING_EXPLICIT_ENROLMENT_DATE'\n      ELSE NULL\n    END AS exclusion_reason\n  FROM normalized_stu_subjects n\n  CROSS JOIN cfg\n  LEFT JOIN enrolment_dedup ed\n    ON ed.ia_number = n.ia_number AND ed.subject_id = n.subject_id\n), session_statuses AS (\n  SELECT\n    cs_sub.ia_number,\n    cs_sub.student_name,\n    cs_sub.batch_code,\n    cs_sub.scope,\n    CASE WHEN cs_sub.scope = 'subject_wise' THEN cs.subject_code ELSE 'ALL' END AS scope_subject,\n    cs_sub.policy_configured,\n    cs_sub.policy_fallback_used,\n    cs_sub.threshold_pct,\n    cs_sub.exclude_excused,\n    CASE\n      WHEN EXISTS (\n        SELECT 1\n        FROM phase2_approved_leave lv\n        WHERE UPPER(TRIM(lv.ia_number)) = cs_sub.ia_number\n          AND lv.status = 'Approved'\n          AND cs.session_date BETWEEN lv.start_date AND lv.end_date\n          AND (lv.subject_id IS NULL OR lv.subject_id = cs_sub.subject_id)\n      ) THEN 'Excused_Leave'\n      WHEN al.effective_status IS NOT NULL THEN al.effective_status\n      ELSE 'Absent'\n    END AS resolved_status\n  FROM classified_subjects cs_sub\n  JOIN phase2_conducted_sessions cs\n    ON cs.batch_code = cs_sub.batch_code\n   AND cs.subject_code = cs_sub.subject_code\n   AND (cs_sub.enrolled_from IS NULL OR cs.session_date >= cs_sub.enrolled_from)\n  LEFT JOIN phase2_attendance_log al\n    ON al.conducted_session_id = cs.id AND UPPER(TRIM(al.ia_number)) = cs_sub.ia_number\n  WHERE cs_sub.record_status = 'EVALUATED'\n), conducted AS (\n  SELECT\n    ia_number,\n    student_name,\n    batch_code,\n    scope,\n    scope_subject,\n    policy_configured,\n    policy_fallback_used,\n    threshold_pct,\n    exclude_excused,\n    COUNT(*) AS total_conducted,\n    COUNT(*) FILTER (WHERE resolved_status IN ('Present_Offline','Present_Online')) AS present_classes,\n    COUNT(*) FILTER (WHERE resolved_status = 'Excused_Leave') AS excused_classes\n  FROM session_statuses\n  GROUP BY ia_number, student_name, batch_code, scope, scope_subject, policy_configured, policy_fallback_used, threshold_pct, exclude_excused\n), evaluated_rows AS (\n  SELECT\n    'EVALUATED'::text AS record_status,\n    NULL::text AS exclusion_reason,\n    '[]'::jsonb AS missing_fields,\n    c.policy_configured,\n    c.policy_fallback_used,\n    c.ia_number, c.student_name, c.batch_code, c.scope, c.scope_subject,\n    c.present_classes, c.excused_classes,\n    CASE WHEN c.exclude_excused THEN (c.total_conducted - c.excused_classes) ELSE c.total_conducted END AS denominator_classes,\n    ROUND(\n      CASE WHEN (CASE WHEN c.exclude_excused THEN (c.total_conducted - c.excused_classes) ELSE c.total_conducted END) > 0\n        THEN (c.present_classes::numeric / (CASE WHEN c.exclude_excused THEN (c.total_conducted - c.excused_classes) ELSE c.total_conducted END)) * 100\n        ELSE 100 END,\n      2\n    ) AS percentage,\n    c.threshold_pct\n  FROM conducted c\n), excluded_rows AS (\n  SELECT\n    cs_sub.record_status::text AS record_status,\n    cs_sub.exclusion_reason::text AS exclusion_reason,\n    to_jsonb(cs_sub.missing_fields) AS missing_fields,\n    cs_sub.policy_configured,\n    cs_sub.policy_fallback_used,\n    cs_sub.ia_number,\n    cs_sub.student_name,\n    cs_sub.batch_code,\n    cs_sub.scope,\n    cs_sub.subject_code AS scope_subject,\n    0::bigint AS present_classes,\n    0::bigint AS excused_classes,\n    0::bigint AS denominator_classes,\n    NULL::numeric AS percentage,\n    cs_sub.threshold_pct\n  FROM classified_subjects cs_sub\n  WHERE cs_sub.record_status <> 'EVALUATED'\n), policy_warning_row AS (\n  SELECT\n    'POLICY_FALLBACK_WARNING'::text AS record_status,\n    'MISSING_ATTENDANCE_POLICY_CONFIG'::text AS exclusion_reason,\n    '[\"attendance_policy\"]'::jsonb AS missing_fields,\n    cfg.policy_configured,\n    cfg.policy_fallback_used,\n    NULL::varchar AS ia_number,\n    NULL::varchar AS student_name,\n    NULL::varchar AS batch_code,\n    cfg.scope,\n    'ALL'::varchar AS scope_subject,\n    0::bigint AS present_classes,\n    0::bigint AS excused_classes,\n    0::bigint AS denominator_classes,\n    NULL::numeric AS percentage,\n    cfg.threshold_pct\n  FROM cfg\n  WHERE NOT cfg.policy_configured\n)\nSELECT * FROM evaluated_rows\nUNION ALL\nSELECT * FROM excluded_rows\nUNION ALL\nSELECT * FROM policy_warning_row;",
+        "query": "WITH policy AS (\n  SELECT config_value, TRUE AS config_found FROM phase2_config WHERE config_key = 'attendance_policy' LIMIT 1\n), cfg AS (\n  SELECT\n    COALESCE(p.config_found, FALSE) AS policy_configured,\n    NOT COALESCE(p.config_found, FALSE) AS policy_fallback_used,\n    COALESCE((p.config_value->>'exclude_excused_from_denominator')::boolean, true) AS exclude_excused,\n    COALESCE((p.config_value->>'low_attendance_threshold_pct')::numeric, 80) AS threshold_pct,\n    COALESCE(NULLIF(TRIM(p.config_value->>'low_attendance_scope'), ''), 'subject_wise') AS scope,\n    COALESCE((p.config_value->>'require_explicit_enrolment_date')::boolean, true) AS require_enrolment\n  FROM (SELECT 1) d\n  LEFT JOIN policy p ON TRUE\n), dedup_stu_subjects AS (\n  SELECT DISTINCT\n    UPPER(TRIM(s.roll_no)) AS ia_number,\n    s.name AS student_name,\n    NULLIF(TRIM(COALESCE(s.class, '')), '') AS raw_class,\n    NULLIF(TRIM(COALESCE(s.board, '')), '') AS raw_board,\n    NULLIF(TRIM(COALESCE(s.batch, '')), '') AS raw_batch,\n    sub.subject_id,\n    NULLIF(TRIM(BOTH '_' FROM UPPER(REGEXP_REPLACE(TRIM(COALESCE(sub.subject_name, '')), '[^A-Za-z0-9]+', '_', 'g'))), '') AS subject_code\n  FROM students s\n  JOIN student_subjects ss ON UPPER(TRIM(ss.roll_no)) = UPPER(TRIM(s.roll_no))\n  JOIN subjects sub ON sub.subject_id = ss.subject_id\n  WHERE ($1::varchar IS NULL OR UPPER(TRIM(s.roll_no)) = UPPER(TRIM($1)))\n), normalized_stu_subjects AS (\n  SELECT\n    d.ia_number,\n    d.student_name,\n    d.subject_id,\n    d.subject_code,\n    NULLIF(TRIM(BOTH '_' FROM UPPER(REGEXP_REPLACE(COALESCE(d.raw_class, ''), '[^A-Za-z0-9]+', '_', 'g'))), '') AS norm_class,\n    NULLIF(\n      TRIM(BOTH '_' FROM UPPER(REGEXP_REPLACE(\n        CASE LOWER(REGEXP_REPLACE(COALESCE(d.raw_board, ''), '\\s+', ' ', 'g'))\n          WHEN 'cbse' THEN 'CBSE'\n          WHEN 'icse' THEN 'ICSE'\n          WHEN 'isc' THEN 'ISC'\n          WHEN 'state board' THEN 'State Board'\n          WHEN 'stateboard' THEN 'State Board'\n          WHEN 'state' THEN 'State Board'\n          WHEN '' THEN ''\n          ELSE REGEXP_REPLACE(d.raw_board, '\\s+', ' ', 'g')\n        END,\n        '[^A-Za-z0-9]+', '_', 'g'\n      ))),\n      ''\n    ) AS norm_board,\n    CASE LOWER(REGEXP_REPLACE(COALESCE(d.raw_batch, ''), '\\s+', ' ', 'g'))\n      WHEN 'regular batch' THEN 'REG'\n      WHEN 'regular' THEN 'REG'\n      WHEN 'test batch' THEN 'TST'\n      WHEN 'weekend batch' THEN 'WKD'\n      WHEN '' THEN NULL\n      ELSE NULLIF(TRIM(BOTH '_' FROM UPPER(REGEXP_REPLACE(d.raw_batch, '[^A-Za-z0-9]+', '_', 'g'))), '')\n    END AS norm_batch\n  FROM dedup_stu_subjects d\n), enrolment_dedup AS (\n  SELECT\n    UPPER(TRIM(enr.ia_number)) AS ia_number,\n    enr.subject_id,\n    MAX(enr.enrolled_from) AS enrolled_from\n  FROM phase2_student_subject_enrolments enr\n  WHERE enr.is_active = TRUE\n  GROUP BY UPPER(TRIM(enr.ia_number)), enr.subject_id\n), classified_subjects AS (\n  SELECT\n    n.ia_number,\n    n.student_name,\n    n.subject_id,\n    n.subject_code,\n    CASE\n      WHEN n.norm_class IS NOT NULL AND n.norm_board IS NOT NULL AND n.norm_batch IS NOT NULL\n      THEN n.norm_class || '-' || n.norm_board || '-' || n.norm_batch\n      ELSE NULL\n    END AS batch_code,\n    ed.enrolled_from,\n    cfg.policy_configured,\n    cfg.policy_fallback_used,\n    cfg.scope,\n    cfg.threshold_pct,\n    cfg.exclude_excused,\n    cfg.require_enrolment,\n    ARRAY_REMOVE(ARRAY[\n      CASE WHEN n.norm_class IS NULL THEN 'class' END,\n      CASE WHEN n.norm_board IS NULL THEN 'board' END,\n      CASE WHEN n.norm_batch IS NULL THEN 'batch' END,\n      CASE WHEN cfg.require_enrolment AND ed.enrolled_from IS NULL THEN 'enrolled_from' END\n    ], NULL) AS missing_fields,\n    CASE\n      WHEN n.norm_class IS NULL OR n.norm_board IS NULL OR n.norm_batch IS NULL THEN 'EXCLUDED_DATA_QUALITY'\n      WHEN cfg.require_enrolment AND ed.enrolled_from IS NULL THEN 'EXCLUDED_MISSING_ENROLMENT'\n      ELSE 'EVALUATED'\n    END AS record_status,\n    CASE\n      WHEN n.norm_class IS NULL OR n.norm_board IS NULL OR n.norm_batch IS NULL THEN 'MISSING_OR_INVALID_BATCH_MAPPING'\n      WHEN cfg.require_enrolment AND ed.enrolled_from IS NULL THEN 'MISSING_EXPLICIT_ENROLMENT_DATE'\n      ELSE NULL\n    END AS exclusion_reason\n  FROM normalized_stu_subjects n\n  CROSS JOIN cfg\n  LEFT JOIN enrolment_dedup ed\n    ON ed.ia_number = n.ia_number AND ed.subject_id = n.subject_id\n), session_statuses AS (\n  SELECT\n    cs_sub.ia_number,\n    cs_sub.student_name,\n    cs_sub.batch_code,\n    cs_sub.scope,\n    CASE WHEN cs_sub.scope = 'subject_wise' THEN cs.subject_code ELSE 'ALL' END AS scope_subject,\n    cs_sub.policy_configured,\n    cs_sub.policy_fallback_used,\n    cs_sub.threshold_pct,\n    cs_sub.exclude_excused,\n    CASE\n      WHEN al.effective_status IN ('Present_Offline','Present_Online') THEN al.effective_status\n      WHEN EXISTS (\n        SELECT 1\n        FROM phase2_approved_leave lv\n        WHERE UPPER(TRIM(lv.ia_number)) = cs_sub.ia_number\n          AND lv.status = 'Approved'\n          AND cs.session_date BETWEEN lv.start_date AND lv.end_date\n          AND (lv.subject_id IS NULL OR lv.subject_id = cs_sub.subject_id)\n      ) THEN 'Excused_Leave'\n      WHEN al.effective_status IS NOT NULL THEN al.effective_status\n      ELSE 'Absent'\n    END AS resolved_status\n  FROM classified_subjects cs_sub\n  JOIN phase2_conducted_sessions cs\n    ON cs.batch_code = cs_sub.batch_code\n   AND cs.subject_code = cs_sub.subject_code\n   AND (cs_sub.enrolled_from IS NULL OR cs.session_date >= cs_sub.enrolled_from)\n  LEFT JOIN phase2_attendance_log al\n    ON al.conducted_session_id = cs.id AND UPPER(TRIM(al.ia_number)) = cs_sub.ia_number\n  WHERE cs_sub.record_status = 'EVALUATED'\n), conducted AS (\n  SELECT\n    ia_number,\n    student_name,\n    batch_code,\n    scope,\n    scope_subject,\n    policy_configured,\n    policy_fallback_used,\n    threshold_pct,\n    exclude_excused,\n    COUNT(*) AS total_conducted,\n    COUNT(*) FILTER (WHERE resolved_status IN ('Present_Offline','Present_Online')) AS present_classes,\n    COUNT(*) FILTER (WHERE resolved_status = 'Excused_Leave') AS excused_classes\n  FROM session_statuses\n  GROUP BY ia_number, student_name, batch_code, scope, scope_subject, policy_configured, policy_fallback_used, threshold_pct, exclude_excused\n), evaluated_rows AS (\n  SELECT\n    'EVALUATED'::text AS record_status,\n    NULL::text AS exclusion_reason,\n    '[]'::jsonb AS missing_fields,\n    c.policy_configured,\n    c.policy_fallback_used,\n    c.ia_number, c.student_name, c.batch_code, c.scope, c.scope_subject,\n    c.present_classes, c.excused_classes,\n    CASE WHEN c.exclude_excused THEN (c.total_conducted - c.excused_classes) ELSE c.total_conducted END AS denominator_classes,\n    ROUND(\n      CASE WHEN (CASE WHEN c.exclude_excused THEN (c.total_conducted - c.excused_classes) ELSE c.total_conducted END) > 0\n        THEN (c.present_classes::numeric / (CASE WHEN c.exclude_excused THEN (c.total_conducted - c.excused_classes) ELSE c.total_conducted END)) * 100\n        ELSE 100 END,\n      2\n    ) AS percentage,\n    c.threshold_pct\n  FROM conducted c\n), excluded_rows AS (\n  SELECT\n    cs_sub.record_status::text AS record_status,\n    cs_sub.exclusion_reason::text AS exclusion_reason,\n    to_jsonb(cs_sub.missing_fields) AS missing_fields,\n    cs_sub.policy_configured,\n    cs_sub.policy_fallback_used,\n    cs_sub.ia_number,\n    cs_sub.student_name,\n    cs_sub.batch_code,\n    cs_sub.scope,\n    cs_sub.subject_code AS scope_subject,\n    0::bigint AS present_classes,\n    0::bigint AS excused_classes,\n    0::bigint AS denominator_classes,\n    NULL::numeric AS percentage,\n    cs_sub.threshold_pct\n  FROM classified_subjects cs_sub\n  WHERE cs_sub.record_status <> 'EVALUATED'\n), policy_warning_row AS (\n  SELECT\n    'POLICY_FALLBACK_WARNING'::text AS record_status,\n    'MISSING_ATTENDANCE_POLICY_CONFIG'::text AS exclusion_reason,\n    '[\"attendance_policy\"]'::jsonb AS missing_fields,\n    cfg.policy_configured,\n    cfg.policy_fallback_used,\n    NULL::varchar AS ia_number,\n    NULL::varchar AS student_name,\n    NULL::varchar AS batch_code,\n    cfg.scope,\n    'ALL'::varchar AS scope_subject,\n    0::bigint AS present_classes,\n    0::bigint AS excused_classes,\n    0::bigint AS denominator_classes,\n    NULL::numeric AS percentage,\n    cfg.threshold_pct\n  FROM cfg\n  WHERE NOT cfg.policy_configured\n)\nSELECT * FROM evaluated_rows\nUNION ALL\nSELECT * FROM excluded_rows\nUNION ALL\nSELECT * FROM policy_warning_row;",
         "options": {
           "queryReplacement": "={{ [$json.ia_number || null] }}"
         }
@@ -50,7 +59,10 @@
       "name": "Calculate Configurable Attendance %",
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.5,
-      "position": [420, 360],
+      "position": [
+        420,
+        360
+      ],
       "credentials": {
         "postgres": {
           "id": "POSTGRES_PHASE2_CREDENTIAL",
@@ -87,7 +99,10 @@
       "name": "Is Evaluable Attendance Record?",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
-      "position": [560, 360]
+      "position": [
+        560,
+        360
+      ]
     },
     {
       "parameters": {
@@ -97,7 +112,10 @@
       "name": "Report Excluded & Config Audit Issues",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [560, 580]
+      "position": [
+        560,
+        580
+      ]
     },
     {
       "parameters": {
@@ -128,7 +146,10 @@
       "name": "Is Below Threshold (< 80%)?",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
-      "position": [760, 360]
+      "position": [
+        760,
+        360
+      ]
     },
     {
       "parameters": {
@@ -142,7 +163,10 @@
       "name": "Insert Unresolved Alert (Suppress Repeats)",
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.5,
-      "position": [1000, 240],
+      "position": [
+        1000,
+        240
+      ],
       "credentials": {
         "postgres": {
           "id": "POSTGRES_PHASE2_CREDENTIAL",
@@ -162,7 +186,10 @@
       "name": "Resolve Open Alert if Recovered",
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.5,
-      "position": [1000, 480],
+      "position": [
+        1000,
+        480
+      ],
       "credentials": {
         "postgres": {
           "id": "POSTGRES_PHASE2_CREDENTIAL",
@@ -199,7 +226,10 @@
       "name": "Newly Opened Alert?",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
-      "position": [1240, 240]
+      "position": [
+        1240,
+        240
+      ]
     },
     {
       "parameters": {
@@ -213,7 +243,10 @@
       "name": "Log Coordinator Escalation (Dry-Run Safe)",
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.5,
-      "position": [1480, 220],
+      "position": [
+        1480,
+        220
+      ],
       "credentials": {
         "postgres": {
           "id": "POSTGRES_PHASE2_CREDENTIAL",
@@ -224,32 +257,94 @@
   ],
   "connections": {
     "Execute Workflow Trigger": {
-      "main": [[{ "node": "Calculate Configurable Attendance %", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Calculate Configurable Attendance %",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Daily 8 PM Reconciliation Schedule": {
-      "main": [[{ "node": "Calculate Configurable Attendance %", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Calculate Configurable Attendance %",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Calculate Configurable Attendance %": {
-      "main": [[{ "node": "Is Evaluable Attendance Record?", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Is Evaluable Attendance Record?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Is Evaluable Attendance Record?": {
       "main": [
-        [{ "node": "Is Below Threshold (< 80%)?", "type": "main", "index": 0 }],
-        [{ "node": "Report Excluded & Config Audit Issues", "type": "main", "index": 0 }]
+        [
+          {
+            "node": "Is Below Threshold (< 80%)?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Report Excluded & Config Audit Issues",
+            "type": "main",
+            "index": 0
+          }
+        ]
       ]
     },
     "Is Below Threshold (< 80%)?": {
       "main": [
-        [{ "node": "Insert Unresolved Alert (Suppress Repeats)", "type": "main", "index": 0 }],
-        [{ "node": "Resolve Open Alert if Recovered", "type": "main", "index": 0 }]
+        [
+          {
+            "node": "Insert Unresolved Alert (Suppress Repeats)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Resolve Open Alert if Recovered",
+            "type": "main",
+            "index": 0
+          }
+        ]
       ]
     },
     "Insert Unresolved Alert (Suppress Repeats)": {
-      "main": [[{ "node": "Newly Opened Alert?", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Newly Opened Alert?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Newly Opened Alert?": {
       "main": [
-        [{ "node": "Log Coordinator Escalation (Dry-Run Safe)", "type": "main", "index": 0 }],
+        [
+          {
+            "node": "Log Coordinator Escalation (Dry-Run Safe)",
+            "type": "main",
+            "index": 0
+          }
+        ],
         []
       ]
     }
