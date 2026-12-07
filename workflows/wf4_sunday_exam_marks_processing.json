@@ -1,0 +1,477 @@
+{
+  "name": "Phase 2 - WF4 Sunday Exam Marks Processing",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## WF4: Sunday Examination Marks Processing\n- Auth: X-Webhook-Secret\n- Separates Absent (RETEST_REQUIRED) from Zero Score (REMEDIAL_CLASS)\n- Standard Competition Ranking (1, 1, 3) within Class + Normalized Board + Subject + Test\n- Excludes absent students from batch_average\n- Calculates 3-exam trend from prior phase2_exam_results\n- Stores in Postgres phase2_exam_results + retryable sync to Exam_Tracker sheet\n- Routes present -> WF5/WF6, absent or <50% -> WF7",
+        "height": 240,
+        "width": 460
+      },
+      "id": "wf4-note",
+      "name": "Workflow Documentation",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [140, 20]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "sunday-marks-uploaded",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "wf4-webhook",
+      "name": "Webhook Sunday Marks Uploaded",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [140, 320],
+      "webhookId": "phase2-sunday-marks-uploaded"
+    },
+    {
+      "parameters": {
+        "jsCode": "const headers = $input.first().json.headers || {};\nconst expected = $env.PHASE2_WEBHOOK_SECRET;\nconst provided = headers['x-webhook-secret'] || headers['X-Webhook-Secret'];\nreturn [{ json: { body: $input.first().json.body, _authorized: Boolean(expected && provided && provided === expected) } }];"
+      },
+      "id": "wf4-auth",
+      "name": "Verify Webhook Secret",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [360, 320]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json._authorized }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "wf4-auth-if",
+      "name": "Is Authorized?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [560, 320]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\"status\":\"unauthorized\"}",
+        "options": {
+          "responseCode": 401
+        }
+      },
+      "id": "wf4-401",
+      "name": "Respond 401 Unauthorized",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [560, 520]
+    },
+    {
+      "parameters": {
+        "jsCode": "const body = $input.first().json.body;\nconst isValidCalendarDate = (str) => {\n  if (!/^\\d{4}-\\d{2}-\\d{2}$/.test(str)) return false;\n  const [y, m, d] = str.split('-').map(Number);\n  const dt = new Date(Date.UTC(y, m - 1, d));\n  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;\n};\nconst cleanRequiredToken = (val) => {\n  if (val === null || val === undefined || typeof val === 'object') return '';\n  const s = String(val).trim();\n  if (!s || s.toLowerCase() === 'undefined' || s.toLowerCase() === 'null') return '';\n  return s;\n};\nconst invalidPayload = (msg) => [{\n  json: {\n    _request_valid: false,\n    _http_status: 400,\n    body: {\n      status: 'validation_error',\n      error: msg,\n      summary: { total: 0, inserted: 0, skipped_duplicate: 0, validation_errors: 1, side_effect_warnings: 0 },\n      results: []\n    }\n  }\n}];\n\nif (!body || typeof body !== 'object' || Array.isArray(body)) {\n  return invalidPayload('Validation failed: request body must be a JSON object');\n}\nconst testId = cleanRequiredToken(body.test_id);\nconst examDate = cleanRequiredToken(body.exam_date);\nconst className = cleanRequiredToken(body.class);\nconst rawBoard = cleanRequiredToken(body.board);\nconst subjectName = cleanRequiredToken(body.subject);\nconst examSourceType = cleanRequiredToken(body.exam_source_type) || 'phase2_independent';\nif (!testId || !isValidCalendarDate(examDate) || !className || !rawBoard || !subjectName) {\n  return invalidPayload('Validation failed: test_id, valid calendar exam_date (YYYY-MM-DD), class, board, and subject are required');\n}\nif (!['phase2_independent', 'geniecampus_test'].includes(examSourceType)) {\n  return invalidPayload(`Validation failed: unsupported exam_source_type '${examSourceType}'`);\n}\nconst maxMarks = Number(body.max_marks);\nif (!Number.isFinite(maxMarks) || maxMarks <= 0) {\n  return invalidPayload('Validation failed: max_marks must be a positive number');\n}\nif (!Array.isArray(body.records) || body.records.length === 0) {\n  return invalidPayload('Validation failed: records must be a non-empty array');\n}\n\nconst boardMap = { cbse: 'CBSE', icse: 'ICSE', isc: 'ISC', 'state board': 'State Board', stateboard: 'State Board', state: 'State Board' };\nconst collapsedBoard = rawBoard.replace(/\\s+/g, ' ');\nconst normBoard = boardMap[collapsedBoard.toLowerCase()] || collapsedBoard;\n\nconst rows = [];\nfor (let idx = 0; idx < body.records.length; idx++) {\n  const r = body.records[idx] || {};\n  const ia = cleanRequiredToken(r.ia_number).toUpperCase();\n  if (!ia) {\n    return invalidPayload(`Validation failed at record[${idx}]: ia_number is required`);\n  }\n  const rawMarks = r.marks_obtained;\n  const rawMarksStr = typeof rawMarks === 'string' ? rawMarks.trim() : '';\n  const marksIsA = rawMarksStr.toUpperCase() === 'A';\n  const explicitAbsentTrue = r.is_absent === true || (typeof r.is_absent === 'string' && r.is_absent.trim().toLowerCase() === 'true');\n  const explicitAbsentFalse = r.is_absent === false || (typeof r.is_absent === 'string' && r.is_absent.trim().toLowerCase() === 'false');\n  if (explicitAbsentFalse && marksIsA) {\n    return invalidPayload(`Validation failed for ${ia}: contradictory is_absent=false with marks_obtained='A'`);\n  }\n  if (explicitAbsentTrue && rawMarks !== null && rawMarks !== undefined && String(rawMarks).trim() !== '' && !marksIsA) {\n    return invalidPayload(`Validation failed for ${ia}: absent student cannot have numeric marks_obtained`);\n  }\n  const isAbsent = explicitAbsentTrue || marksIsA;\n  let marks = null;\n  let pct = null;\n  let flag = 'RETEST_REQUIRED';\n  if (!isAbsent) {\n    if (rawMarks === null || rawMarks === undefined || String(rawMarks).trim() === '') {\n      return invalidPayload(`Validation failed for ${ia}: marks_obtained is required for present student`);\n    }\n    marks = Number(rawMarks);\n    if (!Number.isFinite(marks) || marks < 0 || marks > maxMarks) {\n      return invalidPayload(`Validation failed for ${ia}: marks_obtained must be between 0 and ${maxMarks}`);\n    }\n    pct = Number(((marks / maxMarks) * 100).toFixed(2));\n    flag = pct < 50 ? 'REMEDIAL_CLASS' : 'NONE';\n  }\n  rows.push({\n    _request_valid: true,\n    exam_source_type: examSourceType,\n    test_id: testId,\n    exam_date: examDate,\n    ia_number: ia,\n    student_name: String(r.student_name ?? '').trim(),\n    class_name: className,\n    raw_board: rawBoard,\n    normalized_board: normBoard,\n    subject_name: subjectName,\n    subject_topic: String(body.subject_topic ?? '').trim(),\n    marks_obtained: marks,\n    max_marks: maxMarks,\n    is_absent: isAbsent,\n    percentage: pct,\n    remedial_flag: flag\n  });\n}\nconst present = rows.filter((x) => !x.is_absent);\nconst avg = present.length ? Number((present.reduce((s, x) => s + x.percentage, 0) / present.length).toFixed(2)) : null;\npresent.sort((a, b) => b.marks_obtained - a.marks_obtained);\nlet lastMarks = null;\nlet lastRank = 0;\npresent.forEach((r, idx) => {\n  if (lastMarks === null || r.marks_obtained !== lastMarks) {\n    lastRank = idx + 1;\n    lastMarks = r.marks_obtained;\n  }\n  r.batch_rank = lastRank;\n});\nreturn rows.map((r) => ({ json: { ...r, batch_average: avg, batch_rank: r.is_absent ? null : r.batch_rank } }));"
+      },
+      "id": "wf4-compute",
+      "name": "Validate, Rank (1,1,3) & Compute Batch Avg",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [760, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json._request_valid }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "wf4-valid-if",
+      "name": "Is Payload Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [940, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH stu AS (\n  SELECT roll_no, name FROM students WHERE UPPER(TRIM(roll_no)) = UPPER(TRIM($3)) LIMIT 1\n), trend AS (\n  SELECT COALESCE(jsonb_agg(jsonb_build_object('exam_date', exam_date, 'test_id', test_id, 'subject_topic', subject_topic, 'marks_obtained', marks_obtained, 'max_marks', max_marks, 'percentage', percentage) ORDER BY exam_date DESC), '[]'::jsonb) AS last_3\n  FROM (\n    SELECT exam_date, test_id, subject_topic, marks_obtained, max_marks, percentage\n    FROM phase2_exam_results\n    WHERE UPPER(TRIM(ia_number)) = UPPER(TRIM($3)) AND LOWER(TRIM(subject_name)) = LOWER(TRIM($7)) AND is_absent = FALSE AND test_id <> $1\n    ORDER BY exam_date DESC LIMIT 3\n  ) t\n), subj AS (\n  SELECT subject_id FROM subjects WHERE LOWER(TRIM(subject_name)) = LOWER(TRIM($7)) LIMIT 1\n), ins AS (\n  INSERT INTO phase2_exam_results (\n    exam_source_type, geniecampus_test_code, test_id, exam_date, ia_number, student_name,\n    class_name, raw_board, normalized_board, subject_id, subject_name, subject_topic,\n    marks_obtained, max_marks, is_absent, percentage, batch_rank, batch_average, trend_last_3, remedial_flag\n  )\n  SELECT\n    $15, CASE WHEN $15 = 'geniecampus_test' THEN $1 ELSE NULL END, $1, $2::date, stu.roll_no, COALESCE(NULLIF($4, ''), stu.name),\n    $5, $6, $16, subj.subject_id, $7, $8,\n    $9, $10, $11, $12, $13, $14, trend.last_3, $17\n  FROM stu\n  CROSS JOIN trend\n  LEFT JOIN subj ON TRUE\n  ON CONFLICT (test_id, ia_number) DO NOTHING\n  RETURNING *\n)\nSELECT\n  CASE\n    WHEN stu.roll_no IS NULL THEN 'STUDENT_NOT_FOUND'\n    WHEN ins.id IS NOT NULL THEN 'INSERTED'\n    ELSE 'DUPLICATE'\n  END AS outcome,\n  ins.id,\n  COALESCE(ins.exam_source_type, $15) AS exam_source_type,\n  ins.geniecampus_test_code,\n  COALESCE(ins.test_id, $1) AS test_id,\n  COALESCE(ins.exam_date::text, $2::text) AS exam_date,\n  COALESCE(ins.ia_number, stu.roll_no, UPPER(TRIM($3))) AS ia_number,\n  COALESCE(ins.student_name, NULLIF($4, ''), stu.name) AS student_name,\n  COALESCE(ins.class_name, $5) AS class_name,\n  COALESCE(ins.raw_board, $6) AS raw_board,\n  COALESCE(ins.normalized_board, $16) AS normalized_board,\n  ins.subject_id,\n  COALESCE(ins.subject_name, $7) AS subject_name,\n  COALESCE(ins.subject_topic, $8) AS subject_topic,\n  COALESCE(ins.marks_obtained, $9::numeric) AS marks_obtained,\n  COALESCE(ins.max_marks, $10::numeric) AS max_marks,\n  COALESCE(ins.is_absent, $11::boolean) AS is_absent,\n  COALESCE(ins.percentage, $12::numeric) AS percentage,\n  COALESCE(ins.batch_rank, $13::integer) AS batch_rank,\n  COALESCE(ins.batch_average, $14::numeric) AS batch_average,\n  COALESCE(ins.trend_last_3, '[]'::jsonb) AS trend_last_3,\n  COALESCE(ins.remedial_flag, $17) AS remedial_flag\nFROM (SELECT 1) AS driver\nLEFT JOIN stu ON TRUE\nLEFT JOIN ins ON TRUE;",
+        "options": {
+          "queryReplacement": "={{ [$json.test_id, $json.exam_date, $json.ia_number, $json.student_name, $json.class_name, $json.raw_board, $json.subject_name, $json.subject_topic, $json.marks_obtained, $json.max_marks, $json.is_absent, $json.percentage, $json.batch_rank, $json.batch_average, $json.exam_source_type, $json.normalized_board, $json.remedial_flag] }}"
+        }
+      },
+      "id": "wf4-pg-insert",
+      "name": "Insert Idempotent Exam Result + 3-Exam Trend",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1140, 280],
+      "credentials": {
+        "postgres": {
+          "id": "POSTGRES_PHASE2_CREDENTIAL",
+          "name": "Intellekt Testing Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const items = $input.all();\nif (!items || items.length === 0) {\n  throw new Error('Unexpected empty output from Insert Idempotent Exam Result');\n}\nconst validOutcomes = new Set(['INSERTED', 'DUPLICATE', 'STUDENT_NOT_FOUND']);\nconst outcomes = items.map((item) => {\n  const j = item.json || {};\n  if (j.error || !validOutcomes.has(j.outcome)) {\n    throw new Error(`Database operation returned unexpected outcome: ${j.error ? (j.error.message || j.error) : j.outcome}`);\n  }\n  return j;\n});\nconst insertedRecords = outcomes.filter((r) => r.outcome === 'INSERTED');\nreturn [{\n  json: {\n    outcomes,\n    inserted_records: insertedRecords,\n    has_inserted: insertedRecords.length > 0\n  }\n}];"
+      },
+      "id": "wf4-envelope",
+      "name": "Build Exam Execution Envelope",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1340, 280]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.has_inserted }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "wf4-has-inserted-if",
+      "name": "Has Inserted Exam Records?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [1540, 280]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const envelope = $('Build Exam Execution Envelope').first().json;\nreturn (envelope.inserted_records || []).map((r) => ({ json: r }));"
+      },
+      "id": "wf4-expand-inserted",
+      "name": "Expand Inserted Exam Records",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1740, 180]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ $env.GOOGLE_SPREADSHEET_ID }}"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "={{ $env.GOOGLE_SHEET_EXAM_TAB || 'Exam_Tracker' }}"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Test_ID": "={{ $json.test_id }}",
+            "Exam_Date": "={{ $json.exam_date }}",
+            "IA_Number": "={{ $json.ia_number }}",
+            "Subject_Topic": "={{ $json.subject_topic }}",
+            "Marks_Obtained": "={{ $json.is_absent ? 'A' : $json.marks_obtained }}",
+            "Max_Marks": "={{ $json.max_marks }}",
+            "Percentage": "={{ $json.is_absent ? 'A' : $json.percentage }}",
+            "Batch_Rank": "={{ $json.is_absent ? '-' : $json.batch_rank }}",
+            "Remedial_Flag": "={{ $json.remedial_flag }}"
+          }
+        }
+      },
+      "id": "wf4-gsheet",
+      "name": "Sync Row to Exam_Tracker Sheet",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [1940, 180],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "continueOnFail": true,
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "GOOGLE_SHEETS_CREDENTIAL",
+          "name": "Google Sheets Phase 2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE phase2_exam_results\nSET sheet_synced = ($3::text IS NULL),\n    sheet_sync_attempts = sheet_sync_attempts + 1,\n    sheet_last_error = $3,\n    sheet_synced_at = CASE WHEN $3::text IS NULL THEN NOW() ELSE sheet_synced_at END,\n    updated_at = NOW()\nWHERE test_id = $1 AND ia_number = $2\nRETURNING test_id, ia_number, sheet_synced, sheet_last_error;",
+        "options": {
+          "queryReplacement": "={{ [$('Expand Inserted Exam Records').item.json.test_id, $('Expand Inserted Exam Records').item.json.ia_number, $json.error ? String($json.error.message || $json.error).replace(/postgres(?:ql)?:\\/\\/[^\\s'\"]+/gi, '[REDACTED_DB_URL]').slice(0, 500) : null] }}"
+        }
+      },
+      "id": "wf4-record-sheet",
+      "name": "Record Exam Sheet Sync Result",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2140, 180],
+      "continueOnFail": true,
+      "alwaysOutputData": true,
+      "credentials": {
+        "postgres": {
+          "id": "POSTGRES_PHASE2_CREDENTIAL",
+          "name": "Intellekt Testing Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const inserted = $('Expand Inserted Exam Records').all().map((i) => i.json);\nconst present = inserted.filter((r) => r.is_absent === false);\nreturn [{\n  json: {\n    has_present: present.length > 0,\n    present_records: present\n  }\n}];"
+      },
+      "id": "wf4-check-present",
+      "name": "Check Present Exam Records",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2340, 180]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.has_present }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "wf4-present-if",
+      "name": "Present Student (Generate Scorecard)?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [2540, 180]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const presentState = $('Check Present Exam Records').first().json;\nreturn (presentState.present_records || []).map((r) => ({ json: r }));"
+      },
+      "id": "wf4-expand-present",
+      "name": "Expand Present Students",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2740, 120]
+    },
+    {
+      "parameters": {
+        "workflowId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "Phase 2 - WF5 PDF Scorecard Generation"
+        }
+      },
+      "id": "wf4-call-wf5",
+      "name": "Trigger WF5 Scorecard Generation",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.1,
+      "position": [2940, 120],
+      "continueOnFail": true,
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const inserted = $('Expand Inserted Exam Records').all().map((i) => i.json);\nconst remedial = inserted.filter((r) => r.remedial_flag === 'RETEST_REQUIRED' || r.remedial_flag === 'REMEDIAL_CLASS');\nreturn [{\n  json: {\n    has_remedial: remedial.length > 0,\n    remedial_records: remedial\n  }\n}];"
+      },
+      "id": "wf4-check-remedial",
+      "name": "Check Remedial or Retest Needed",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [3140, 180]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.has_remedial }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "wf4-remedial-if",
+      "name": "Any Remedial or Retest Records?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [3340, 180]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const remState = $('Check Remedial or Retest Needed').first().json;\nreturn (remState.remedial_records || []).map((r) => ({ json: r }));"
+      },
+      "id": "wf4-expand-remedial",
+      "name": "Expand Remedial Records",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [3540, 120]
+    },
+    {
+      "parameters": {
+        "workflowId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "Phase 2 - WF7 Re-test and Remedial Management"
+        }
+      },
+      "id": "wf4-call-wf7",
+      "name": "Trigger WF7 Re-test & Remedial Management",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.1,
+      "position": [3740, 120],
+      "continueOnFail": true,
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const envelope = $('Build Exam Execution Envelope').first().json;\nconst outcomes = envelope.outcomes || [];\nconst inserted = outcomes.filter((r) => r.outcome === 'INSERTED');\nconst duplicates = outcomes.filter((r) => r.outcome === 'DUPLICATE');\nconst notFound = outcomes.filter((r) => r.outcome === 'STUDENT_NOT_FOUND');\n\nconst safeReadAll = (nodeName) => {\n  try {\n    return $(nodeName).all().map((i) => i.json || {});\n  } catch (_) {\n    return [];\n  }\n};\n\nconst sideEffectErrors = [];\nlet sheetsFailed = 0;\nlet wf5Failed = 0;\nlet wf7Failed = 0;\n\nif (envelope.has_inserted) {\n  for (const sr of safeReadAll('Record Exam Sheet Sync Result')) {\n    if (sr.error) {\n      sheetsFailed += 1;\n      sideEffectErrors.push({ component: 'google_sheets', ia_number: sr.ia_number || null, message: String(sr.error.message || sr.error) });\n    } else if (sr.sheet_synced === false) {\n      sheetsFailed += 1;\n      sideEffectErrors.push({ component: 'google_sheets', ia_number: sr.ia_number || null, message: sr.sheet_last_error || 'Sheet sync failed' });\n    }\n  }\n  if (inserted.some((r) => r.is_absent === false)) {\n    for (const w5 of safeReadAll('Trigger WF5 Scorecard Generation')) {\n      if (w5.error) {\n        wf5Failed += 1;\n        sideEffectErrors.push({ component: 'wf5', message: String(w5.error.message || w5.error) });\n      }\n    }\n  }\n  if (inserted.some((r) => r.remedial_flag === 'RETEST_REQUIRED' || r.remedial_flag === 'REMEDIAL_CLASS')) {\n    for (const w7 of safeReadAll('Trigger WF7 Re-test & Remedial Management')) {\n      if (w7.error) {\n        wf7Failed += 1;\n        sideEffectErrors.push({ component: 'wf7', message: String(w7.error.message || w7.error) });\n      }\n    }\n  }\n}\n\nlet httpStatus = 200;\nlet status = 'processed';\nif (outcomes.length > 0 && notFound.length === outcomes.length) {\n  httpStatus = 400;\n  status = 'validation_error';\n} else if (notFound.length > 0) {\n  httpStatus = 200;\n  status = 'partial_success';\n} else if (inserted.length === 0 && duplicates.length === outcomes.length) {\n  httpStatus = 200;\n  status = 'skipped_duplicate';\n} else if (sideEffectErrors.length > 0) {\n  httpStatus = 200;\n  status = 'processed_with_side_effect_warnings';\n}\n\nconst results = outcomes.map((r) => ({\n  ia_number: r.ia_number,\n  test_id: r.test_id,\n  outcome: r.outcome,\n  is_absent: Boolean(r.is_absent),\n  marks_obtained: r.marks_obtained,\n  percentage: r.percentage,\n  batch_rank: r.batch_rank,\n  remedial_flag: r.remedial_flag,\n  duplicate: r.outcome === 'DUPLICATE'\n}));\n\nreturn [{\n  json: {\n    _http_status: httpStatus,\n    body: {\n      status,\n      summary: {\n        total: outcomes.length,\n        inserted: inserted.length,\n        skipped_duplicate: duplicates.length,\n        validation_errors: notFound.length,\n        side_effect_warnings: sideEffectErrors.length\n      },\n      results,\n      side_effects: {\n        sheets_failed: sheetsFailed,\n        wf5_failed: wf5Failed,\n        wf7_failed: wf7Failed,\n        ...(sideEffectErrors.length > 0 ? { errors: sideEffectErrors } : {})\n      }\n    }\n  }\n}];"
+      },
+      "id": "wf4-aggregate",
+      "name": "Aggregate Exam Webhook Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [3940, 280]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json._http_status === 400 }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "wf4-is-400-if",
+      "name": "Is Validation Failure (400)?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [4140, 280]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json.body) }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "wf4-200",
+      "name": "Respond 200 Processed",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [4360, 220]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json.body) }}",
+        "options": {
+          "responseCode": 400
+        }
+      },
+      "id": "wf4-400",
+      "name": "Respond 400 Validation Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [4360, 420]
+    }
+  ],
+  "connections": {
+    "Webhook Sunday Marks Uploaded": {
+      "main": [[{ "node": "Verify Webhook Secret", "type": "main", "index": 0 }]]
+    },
+    "Verify Webhook Secret": {
+      "main": [[{ "node": "Is Authorized?", "type": "main", "index": 0 }]]
+    },
+    "Is Authorized?": {
+      "main": [
+        [{ "node": "Validate, Rank (1,1,3) & Compute Batch Avg", "type": "main", "index": 0 }],
+        [{ "node": "Respond 401 Unauthorized", "type": "main", "index": 0 }]
+      ]
+    },
+    "Validate, Rank (1,1,3) & Compute Batch Avg": {
+      "main": [[{ "node": "Is Payload Valid?", "type": "main", "index": 0 }]]
+    },
+    "Is Payload Valid?": {
+      "main": [
+        [{ "node": "Insert Idempotent Exam Result + 3-Exam Trend", "type": "main", "index": 0 }],
+        [{ "node": "Respond 400 Validation Error", "type": "main", "index": 0 }]
+      ]
+    },
+    "Insert Idempotent Exam Result + 3-Exam Trend": {
+      "main": [[{ "node": "Build Exam Execution Envelope", "type": "main", "index": 0 }]]
+    },
+    "Build Exam Execution Envelope": {
+      "main": [[{ "node": "Has Inserted Exam Records?", "type": "main", "index": 0 }]]
+    },
+    "Has Inserted Exam Records?": {
+      "main": [
+        [{ "node": "Expand Inserted Exam Records", "type": "main", "index": 0 }],
+        [{ "node": "Aggregate Exam Webhook Response", "type": "main", "index": 0 }]
+      ]
+    },
+    "Expand Inserted Exam Records": {
+      "main": [[{ "node": "Sync Row to Exam_Tracker Sheet", "type": "main", "index": 0 }]]
+    },
+    "Sync Row to Exam_Tracker Sheet": {
+      "main": [[{ "node": "Record Exam Sheet Sync Result", "type": "main", "index": 0 }]]
+    },
+    "Record Exam Sheet Sync Result": {
+      "main": [[{ "node": "Check Present Exam Records", "type": "main", "index": 0 }]]
+    },
+    "Check Present Exam Records": {
+      "main": [[{ "node": "Present Student (Generate Scorecard)?", "type": "main", "index": 0 }]]
+    },
+    "Present Student (Generate Scorecard)?": {
+      "main": [
+        [{ "node": "Expand Present Students", "type": "main", "index": 0 }],
+        [{ "node": "Check Remedial or Retest Needed", "type": "main", "index": 0 }]
+      ]
+    },
+    "Expand Present Students": {
+      "main": [[{ "node": "Trigger WF5 Scorecard Generation", "type": "main", "index": 0 }]]
+    },
+    "Trigger WF5 Scorecard Generation": {
+      "main": [[{ "node": "Check Remedial or Retest Needed", "type": "main", "index": 0 }]]
+    },
+    "Check Remedial or Retest Needed": {
+      "main": [[{ "node": "Any Remedial or Retest Records?", "type": "main", "index": 0 }]]
+    },
+    "Any Remedial or Retest Records?": {
+      "main": [
+        [{ "node": "Expand Remedial Records", "type": "main", "index": 0 }],
+        [{ "node": "Aggregate Exam Webhook Response", "type": "main", "index": 0 }]
+      ]
+    },
+    "Expand Remedial Records": {
+      "main": [[{ "node": "Trigger WF7 Re-test & Remedial Management", "type": "main", "index": 0 }]]
+    },
+    "Trigger WF7 Re-test & Remedial Management": {
+      "main": [[{ "node": "Aggregate Exam Webhook Response", "type": "main", "index": 0 }]]
+    },
+    "Aggregate Exam Webhook Response": {
+      "main": [[{ "node": "Is Validation Failure (400)?", "type": "main", "index": 0 }]]
+    },
+    "Is Validation Failure (400)?": {
+      "main": [
+        [{ "node": "Respond 400 Validation Error", "type": "main", "index": 0 }],
+        [{ "node": "Respond 200 Processed", "type": "main", "index": 0 }]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "errorWorkflow": "WF8_ERROR_HANDLING_MONITORING"
+  }
+}

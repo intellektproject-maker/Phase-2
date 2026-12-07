@@ -1,0 +1,38 @@
+﻿# Environment secrets
+.env
+.env.*
+!.env.example
+**/.env
+**/.env.*
+!**/.env.example
+
+# Certificates and private keys
+*.crt
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Database backups and local database files
+*.dump
+*.bak
+*.sqlite
+*.sqlite3
+
+# Dependencies
+node_modules/
+
+# Logs
+*.log
+npm-debug.log*
+
+# Operating system and editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Build output
+dist/
+build/
+coverage/

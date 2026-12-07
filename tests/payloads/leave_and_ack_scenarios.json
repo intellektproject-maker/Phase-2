@@ -1,0 +1,22 @@
+{
+  "leave_request": {
+    "ia_number": "IA9001",
+    "start_date": "2026-12-06",
+    "end_date": "2026-12-06",
+    "subject_id": null,
+    "reason": "Dummy medical leave",
+    "requested_by": "parent"
+  },
+  "leave_decision_approved": {
+    "leave_id": 1,
+    "decision": "Approved",
+    "reviewed_by": "COORD_DUMMY",
+    "review_note": "Approved for testing"
+  },
+  "whatsapp_ack_sample": {
+    "provider": "waha",
+    "gateway_message_id": "dummy_msg_001",
+    "ack_status": "delivered",
+    "timestamp": "2026-12-06T11:00:00+05:30"
+  }
+}

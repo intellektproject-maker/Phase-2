@@ -1,0 +1,13 @@
+{
+  "name": "intellekt-academy-phase2",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Intellekt Academy Phase 2 Academic Automation scripts, tests, and migration runner",
+  "scripts": {
+    "test": "node tests/run_tests.js",
+    "migrate:dry-run": "node db/migrate.js --offline-dry-run"
+  },
+  "dependencies": {
+    "pg": "^8.13.1"
+  }
+}

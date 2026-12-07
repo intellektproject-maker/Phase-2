@@ -1,0 +1,66 @@
+{
+  "name": "Phase 2 - WF8 Error Handling and Execution Monitoring",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## WF8: Centralized Error Handling & PII Sanitization\n- Global Error Trigger for WF1-WF7\n- Redacts passwords, Bearer tokens, API keys, webhook secrets, DB URLs, and full phone numbers\n- Stores sanitized incident in phase2_error_logs",
+        "height": 200,
+        "width": 440
+      },
+      "id": "wf8-note",
+      "name": "Workflow Documentation",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [140, 40]
+    },
+    {
+      "parameters": {},
+      "id": "wf8-trigger",
+      "name": "Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [140, 320]
+    },
+    {
+      "parameters": {
+        "jsCode": "const maskPhone = (p) => {\n  const d = String(p || '').replace(/\\D/g, '');\n  return d.length <= 4 ? '****' : '******' + d.slice(-4);\n};\nconst maskString = (text) => String(text || '')\n  .replace(/postgres(?:ql)?:\\/\\/[^\\s'\"]+/gi, '[REDACTED_DB_URL]')\n  .replace(/(Bearer\\s+)[A-Za-z0-9\\-._~+/]+=*/gi, '$1[REDACTED_TOKEN]')\n  .replace(/([A-Za-z0-9_]*(?:password|secret|token|api_key|apikey)[A-Za-z0-9_]*\\s*[:=]\\s*)[^\\s,;]+/gi, '$1[REDACTED]')\n  .replace(/(\\+?\\d[\\d\\s-]{7,}\\d)/g, (m) => maskPhone(m));\nconst sanitize = (val) => {\n  if (val === null || val === undefined) return val;\n  if (typeof val === 'string') return maskString(val);\n  if (Array.isArray(val)) return val.map(sanitize);\n  if (typeof val === 'object') {\n    const out = {};\n    for (const [k, v] of Object.entries(val)) {\n      if (/password|secret|token|api_key|apikey|authorization|database_url/i.test(k)) out[k] = '[REDACTED]';\n      else if (/phone|mobile|contact/i.test(k)) out[k] = maskPhone(v);\n      else out[k] = sanitize(v);\n    }\n    return out;\n  }\n  return val;\n};\nconst err = $input.first().json;\nreturn [{\n  json: {\n    workflow_id: err.workflow?.id || null,\n    workflow_name: err.workflow?.name || 'unknown_workflow',\n    execution_id: err.execution?.id || null,\n    node_name: err.execution?.lastNodeExecuted || null,\n    error_message: maskString(err.execution?.error?.message || 'Unknown error'),\n    sanitized_context: sanitize({ url: err.execution?.url, mode: err.execution?.mode, details: err.execution?.error?.description || null })\n  }\n}];"
+      },
+      "id": "wf8-sanitize",
+      "name": "Sanitize Error & Redact PII/Secrets",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [400, 320]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO phase2_error_logs (workflow_id, workflow_name, execution_id, node_name, error_message, sanitized_context)\nVALUES ($1, $2, $3, $4, $5, $6::jsonb);",
+        "options": {
+          "queryReplacement": "={{ [$json.workflow_id, $json.workflow_name, $json.execution_id, $json.node_name, $json.error_message, JSON.stringify($json.sanitized_context)] }}"
+        }
+      },
+      "id": "wf8-pg-insert",
+      "name": "Insert Sanitized Error Log",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [680, 320],
+      "credentials": {
+        "postgres": {
+          "id": "POSTGRES_PHASE2_CREDENTIAL",
+          "name": "Intellekt Testing Postgres"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Error Trigger": {
+      "main": [[{ "node": "Sanitize Error & Redact PII/Secrets", "type": "main", "index": 0 }]]
+    },
+    "Sanitize Error & Redact PII/Secrets": {
+      "main": [[{ "node": "Insert Sanitized Error Log", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

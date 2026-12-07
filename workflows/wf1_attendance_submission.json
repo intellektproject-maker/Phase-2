@@ -1,0 +1,529 @@
+{
+  "name": "Phase 2 - WF1 Attendance Submission",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## WF1: Hybrid Attendance Submission & Session Registration\n- Endpoint 1 (POST /session-conducted): Registers a conducted class session in phase2_conducted_sessions even when zero student attendance rows are submitted.\n- Endpoint 2 (POST /attendance-submitted): Validates X-Webhook-Secret, links/registers conducted session, prevents duplicate attendance (YYYYMMDD-BATCH-SUBJECT-SESSION-IA_Number), resolves approved leave to Excused_Leave, syncs Attendance_Log sheet, and triggers WF2 & WF3.",
+        "height": 230,
+        "width": 500
+      },
+      "id": "wf1-note",
+      "name": "Workflow Documentation",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [140, 20]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "session-conducted",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "wf1-sess-webhook",
+      "name": "Webhook Session Conducted",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [140, 680],
+      "webhookId": "phase2-session-conducted"
+    },
+    {
+      "parameters": {
+        "jsCode": "const headers = $input.first().json.headers || {};\nconst expected = $env.PHASE2_WEBHOOK_SECRET;\nconst provided = headers['x-webhook-secret'] || headers['X-Webhook-Secret'];\nconst authorized = Boolean(expected && provided && provided === expected);\nif (!authorized) return [{ json: { _authorized: false } }];\nconst body = $input.first().json.body || {};\nconst date = String(body.date || body.session_date || '').trim();\nconst isValidCalendarDate = (str) => {\n  if (!/^\\d{4}-\\d{2}-\\d{2}$/.test(str)) return false;\n  const [y, m, d] = str.split('-').map(Number);\n  const dt = new Date(Date.UTC(y, m - 1, d));\n  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;\n};\nconst subject = String(body.subject || '').trim();\nconst norm = (v, fb='') => String(v || '').trim().toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_+|_+$/g, '') || fb;\nconst normBatch = (v) => String(v || '').trim().toUpperCase().replace(/[^A-Z0-9-]+/g, '_').replace(/^[_-]+|[_-]+$/g, '');\nconst batch = normBatch(body.batch_code);\nconst subjCode = norm(subject, '');\nif (!isValidCalendarDate(date) || !subjCode || !batch) {\n  throw new Error('Validation failed: valid calendar date (YYYY-MM-DD), batch_code, and subject are required');\n}\nconst session = norm(body.session_id || 'S1', 'S1');\nconst sessionKey = `${date.replace(/-/g, '')}-${batch}-${subjCode}-${session}`;\nreturn [{ json: { _authorized: true, session_key: sessionKey, session_date: date, batch_code: batch, class_name: body.class ? String(body.class).trim() || null : null, normalized_board: body.board ? String(body.board).trim() || null : null, subject_name: subject, subject_code: subjCode, session_id: session } }];"
+      },
+      "id": "wf1-sess-validate",
+      "name": "Auth & Validate Conducted Session",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [380, 680]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json._authorized }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "wf1-sess-auth-if",
+      "name": "Session Request Authorized?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [600, 680]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH subj AS (\n  SELECT subject_id, subject_name FROM subjects WHERE LOWER(TRIM(subject_name)) = LOWER(TRIM($6)) LIMIT 1\n)\nINSERT INTO phase2_conducted_sessions (\n  session_key, session_date, batch_code, class_name, normalized_board, subject_id, subject_code, subject_name, session_id\n)\nSELECT\n  $1, $2::date, $3, $4,\n  CASE LOWER(REGEXP_REPLACE(TRIM(COALESCE($5, '')), '\\s+', ' ', 'g'))\n    WHEN 'cbse' THEN 'CBSE'\n    WHEN 'icse' THEN 'ICSE'\n    WHEN 'isc' THEN 'ISC'\n    WHEN 'state board' THEN 'State Board'\n    WHEN 'stateboard' THEN 'State Board'\n    WHEN 'state' THEN 'State Board'\n    WHEN '' THEN NULL\n    ELSE REGEXP_REPLACE(TRIM($5), '\\s+', ' ', 'g')\n  END,\n  subj.subject_id, COALESCE(NULLIF(TRIM(BOTH '_' FROM UPPER(REGEXP_REPLACE(TRIM(COALESCE(subj.subject_name, '')), '[^A-Za-z0-9]+', '_', 'g'))), ''), $7), COALESCE(subj.subject_name, $6), $8\nFROM (SELECT 1) d LEFT JOIN subj ON TRUE\nON CONFLICT (session_key) DO UPDATE SET session_key = EXCLUDED.session_key\nRETURNING id, session_key, session_date, batch_code, subject_code, session_id;",
+        "options": {
+          "queryReplacement": "={{ [$json.session_key, $json.session_date, $json.batch_code, $json.class_name, $json.normalized_board, $json.subject_name, $json.subject_code, $json.session_id] }}"
+        }
+      },
+      "id": "wf1-sess-insert",
+      "name": "Register Conducted Session",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [840, 660],
+      "credentials": {
+        "postgres": {
+          "id": "POSTGRES_PHASE2_CREDENTIAL",
+          "name": "Intellekt Testing Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'session_registered', session_key: $json.session_key }) }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "wf1-sess-200",
+      "name": "Respond 200 Session Registered",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1080, 660]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "attendance-submitted",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "wf1-webhook",
+      "name": "Webhook Attendance Submitted",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [160, 320],
+      "webhookId": "phase2-attendance-submitted"
+    },
+    {
+      "parameters": {
+        "jsCode": "const headers = $input.first().json.headers || {};\nconst expected = $env.PHASE2_WEBHOOK_SECRET;\nconst provided = headers['x-webhook-secret'] || headers['X-Webhook-Secret'];\nconst authorized = Boolean(expected && provided && provided === expected);\nreturn [{ json: { body: $input.first().json.body, _authorized: authorized } }];"
+      },
+      "id": "wf1-auth-check",
+      "name": "Verify Webhook Secret",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [380, 320]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json._authorized }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "wf1-auth-if",
+      "name": "Is Authorized?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [580, 320]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\"status\": \"unauthorized\"}",
+        "options": {
+          "responseCode": 401
+        }
+      },
+      "id": "wf1-401",
+      "name": "Respond 401 Unauthorized",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [580, 520]
+    },
+    {
+      "parameters": {
+        "jsCode": "const body = $input.first().json.body;\nconst isValidCalendarDate = (str) => {\n  if (!/^\\d{4}-\\d{2}-\\d{2}$/.test(str)) return false;\n  const [y, m, d] = str.split('-').map(Number);\n  const dt = new Date(Date.UTC(y, m - 1, d));\n  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;\n};\nconst invalidPayload = (msg) => [{\n  json: {\n    _request_valid: false,\n    _http_status: 400,\n    body: {\n      status: 'validation_error',\n      error: msg,\n      summary: { total: 0, inserted: 0, skipped_duplicate: 0, validation_errors: 1, side_effect_warnings: 0 },\n      results: []\n    }\n  }\n}];\nif (!body || typeof body !== 'object' || Array.isArray(body)) {\n  return invalidPayload('Validation failed: request body must be a JSON object');\n}\nif (Array.isArray(body.records) && body.records.length === 0) {\n  return invalidPayload('Validation failed: records array must not be empty');\n}\nconst items = Array.isArray(body.records) ? body.records : [body];\nconst validStatuses = ['Present_Offline', 'Present_Online', 'Absent', 'Excused_Leave'];\nconst norm = (v, fb='') => String(v || '').trim().toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_+|_+$/g, '') || fb;\nconst normBatch = (v) => String(v || '').trim().toUpperCase().replace(/[^A-Z0-9-]+/g, '_').replace(/^[_-]+|[_-]+$/g, '');\nconst out = [];\nfor (let idx = 0; idx < items.length; idx++) {\n  const rec = items[idx] || {};\n  const date = String(rec.date || '').trim();\n  const ia = String(rec.student_ia_number || rec.ia_number || '').trim().toUpperCase();\n  const subject = String(rec.subject || '').trim();\n  const subjCode = norm(subject, '');\n  const session = norm(rec.session_id || 'S1', 'S1');\n  const status = String(rec.attendance_status || '').trim();\n  if (!isValidCalendarDate(date) || !ia || !subjCode || !validStatuses.includes(status)) {\n    return invalidPayload(`Validation failed at record[${idx}]: valid calendar date (YYYY-MM-DD), student_ia_number, subject, and valid attendance_status are required`);\n  }\n  const batch = rec.batch_code ? normBatch(rec.batch_code) : '';\n  const sessionKey = batch ? `${date.replace(/-/g, '')}-${batch}-${subjCode}-${session}` : null;\n  const attendanceId = sessionKey ? `${sessionKey}-${ia}` : null;\n  out.push({\n    json: {\n      _request_valid: true,\n      attendance_id: attendanceId,\n      session_key: sessionKey,\n      attendance_date: date,\n      batch_code: batch,\n      subject_name: subject,\n      subject_code: subjCode,\n      session_id: session,\n      ia_number: ia,\n      student_name: String(rec.student_name || '').trim(),\n      submitted_status: status\n    }\n  });\n}\nreturn out;"
+      },
+      "id": "wf1-validate",
+      "name": "Validate & Build Attendance ID",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [780, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json._request_valid }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "wf1-valid-if",
+      "name": "Is Payload Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [960, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH stu_raw AS (\n  SELECT roll_no, name, class,\n    CASE LOWER(REGEXP_REPLACE(TRIM(COALESCE(board, '')), '\\s+', ' ', 'g'))\n      WHEN 'cbse' THEN 'CBSE'\n      WHEN 'icse' THEN 'ICSE'\n      WHEN 'isc' THEN 'ISC'\n      WHEN 'state board' THEN 'State Board'\n      WHEN 'stateboard' THEN 'State Board'\n      WHEN 'state' THEN 'State Board'\n      WHEN '' THEN NULL\n      ELSE REGEXP_REPLACE(TRIM(board), '\\s+', ' ', 'g')\n    END AS normalized_board,\n    NULLIF(TRIM(BOTH '_' FROM UPPER(REGEXP_REPLACE(TRIM(COALESCE(class, '')), '[^A-Za-z0-9]+', '_', 'g'))), '') AS norm_class,\n    NULLIF(TRIM(BOTH '_' FROM UPPER(REGEXP_REPLACE(\n      CASE LOWER(REGEXP_REPLACE(TRIM(COALESCE(board, '')), '\\s+', ' ', 'g'))\n        WHEN 'cbse' THEN 'CBSE'\n        WHEN 'icse' THEN 'ICSE'\n        WHEN 'isc' THEN 'ISC'\n        WHEN 'state board' THEN 'State Board'\n        WHEN 'stateboard' THEN 'State Board'\n        WHEN 'state' THEN 'State Board'\n        WHEN '' THEN ''\n        ELSE REGEXP_REPLACE(TRIM(board), '\\s+', ' ', 'g')\n      END,\n      '[^A-Za-z0-9]+', '_', 'g'\n    ))), '') AS norm_board,\n    CASE LOWER(REGEXP_REPLACE(TRIM(COALESCE(batch, '')), '\\s+', ' ', 'g'))\n      WHEN 'regular batch' THEN 'REG'\n      WHEN 'regular' THEN 'REG'\n      WHEN 'test batch' THEN 'TST'\n      WHEN 'weekend batch' THEN 'WKD'\n      WHEN '' THEN NULL\n      ELSE NULLIF(TRIM(BOTH '_' FROM UPPER(REGEXP_REPLACE(TRIM(batch), '[^A-Za-z0-9]+', '_', 'g'))), '')\n    END AS norm_batch\n  FROM students WHERE UPPER(TRIM(roll_no)) = UPPER(TRIM($1)) LIMIT 1\n), stu AS (\n  SELECT roll_no, name, class, normalized_board,\n    COALESCE(NULLIF($5, ''),\n      CASE\n        WHEN norm_class IS NOT NULL AND norm_board IS NOT NULL AND norm_batch IS NOT NULL\n        THEN norm_class || '-' || norm_board || '-' || norm_batch\n        ELSE NULL\n      END\n    ) AS resolved_batch_code,\n    CASE\n      WHEN NULLIF($5, '') IS NOT NULL THEN '[]'::jsonb\n      ELSE to_jsonb(ARRAY_REMOVE(ARRAY[\n        CASE WHEN norm_class IS NULL THEN 'class' END,\n        CASE WHEN norm_board IS NULL THEN 'board' END,\n        CASE WHEN norm_batch IS NULL THEN 'batch' END\n      ], NULL))\n    END AS missing_fields\n  FROM stu_raw\n), subj AS (\n  SELECT subject_id, subject_name,\n    NULLIF(TRIM(BOTH '_' FROM UPPER(REGEXP_REPLACE(TRIM(COALESCE(subject_name, '')), '[^A-Za-z0-9]+', '_', 'g'))), '') AS norm_subject_code\n  FROM subjects WHERE LOWER(TRIM(subject_name)) = LOWER(TRIM($2)) LIMIT 1\n), keys AS (\n  SELECT\n    stu.resolved_batch_code,\n    COALESCE(subj.norm_subject_code, $6) AS resolved_subject_code,\n    TO_CHAR($3::date, 'YYYYMMDD') || '-' || stu.resolved_batch_code || '-' || COALESCE(subj.norm_subject_code, $6) || '-' || $7 AS resolved_session_key,\n    TO_CHAR($3::date, 'YYYYMMDD') || '-' || stu.resolved_batch_code || '-' || COALESCE(subj.norm_subject_code, $6) || '-' || $7 || '-' || stu.roll_no AS resolved_attendance_id\n  FROM stu\n  LEFT JOIN subj ON TRUE\n  WHERE stu.resolved_batch_code IS NOT NULL\n), sess AS (\n  INSERT INTO phase2_conducted_sessions (\n    session_key, session_date, batch_code, class_name, normalized_board, subject_id, subject_code, subject_name, session_id\n  )\n  SELECT\n    keys.resolved_session_key, $3::date, keys.resolved_batch_code, NULLIF(TRIM(COALESCE(stu.class, '')), ''),\n    stu.normalized_board,\n    subj.subject_id, keys.resolved_subject_code, COALESCE(subj.subject_name, $2), $7\n  FROM stu CROSS JOIN keys LEFT JOIN subj ON TRUE\n  ON CONFLICT (session_key) DO UPDATE SET session_key = EXCLUDED.session_key\n  RETURNING id\n), leave_match AS (\n  SELECT id FROM phase2_approved_leave\n  WHERE ia_number = (SELECT roll_no FROM stu)\n    AND status = 'Approved'\n    AND $3::date BETWEEN start_date AND end_date\n    AND (subject_id IS NULL OR subject_id = (SELECT subject_id FROM subj))\n  ORDER BY id DESC LIMIT 1\n), ins AS (\n  INSERT INTO phase2_attendance_log (\n    attendance_id, conducted_session_id, session_key, attendance_date, batch_code, class_name, normalized_board,\n    subject_id, subject_code, subject_name, session_id, ia_number, student_name,\n    submitted_status, effective_status, approved_leave_id\n  )\n  SELECT\n    keys.resolved_attendance_id, sess.id, keys.resolved_session_key, $3::date, keys.resolved_batch_code, NULLIF(TRIM(COALESCE(stu.class, '')), ''),\n    stu.normalized_board,\n    subj.subject_id, keys.resolved_subject_code, COALESCE(subj.subject_name, $2), $7, stu.roll_no,\n    COALESCE(NULLIF($8, ''), stu.name),\n    $9,\n    CASE WHEN $9 = 'Absent' AND leave_match.id IS NOT NULL THEN 'Excused_Leave' ELSE $9 END,\n    leave_match.id\n  FROM stu\n  CROSS JOIN keys\n  CROSS JOIN sess\n  LEFT JOIN subj ON TRUE\n  LEFT JOIN leave_match ON TRUE\n  ON CONFLICT (attendance_id) DO NOTHING\n  RETURNING id, attendance_id, session_key, ia_number, student_name, batch_code, subject_code, effective_status, approved_leave_id\n)\nSELECT\n  CASE\n    WHEN stu.roll_no IS NULL THEN 'STUDENT_NOT_FOUND'\n    WHEN stu.resolved_batch_code IS NULL THEN 'MISSING_BATCH_METADATA'\n    WHEN ins.attendance_id IS NOT NULL THEN 'INSERTED'\n    ELSE 'DUPLICATE'\n  END AS outcome,\n  ins.id,\n  COALESCE(ins.attendance_id, keys.resolved_attendance_id) AS attendance_id,\n  COALESCE(ins.session_key, keys.resolved_session_key) AS session_key,\n  COALESCE(ins.ia_number, stu.roll_no, UPPER(TRIM($1))) AS ia_number,\n  COALESCE(ins.student_name, NULLIF($8, ''), stu.name) AS student_name,\n  COALESCE(ins.batch_code, keys.resolved_batch_code) AS batch_code,\n  COALESCE(ins.subject_code, keys.resolved_subject_code, $6) AS subject_code,\n  ins.effective_status,\n  ins.approved_leave_id,\n  $3::text AS attendance_date,\n  COALESCE(stu.missing_fields, '[]'::jsonb) AS missing_fields\nFROM (SELECT 1) AS driver\nLEFT JOIN stu ON TRUE\nLEFT JOIN keys ON TRUE\nLEFT JOIN ins ON TRUE;",
+        "options": {
+          "queryReplacement": "={{ [$json.ia_number, $json.subject_name, $json.attendance_date, $json.attendance_id, $json.batch_code, $json.subject_code, $json.session_id, $json.student_name, $json.submitted_status] }}"
+        }
+      },
+      "id": "wf1-pg-insert",
+      "name": "Insert Idempotent Attendance Log",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1040, 300],
+      "credentials": {
+        "postgres": {
+          "id": "POSTGRES_PHASE2_CREDENTIAL",
+          "name": "Intellekt Testing Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const items = $input.all();\nif (!items || items.length === 0) {\n  throw new Error('Unexpected empty output from Insert Idempotent Attendance Log');\n}\nconst validOutcomes = new Set(['INSERTED', 'DUPLICATE', 'MISSING_BATCH_METADATA', 'STUDENT_NOT_FOUND']);\nconst outcomes = items.map((item) => {\n  const j = item.json || {};\n  if (j.error || !validOutcomes.has(j.outcome)) {\n    throw new Error(`Database operation returned unexpected outcome: ${j.error ? (j.error.message || j.error) : j.outcome}`);\n  }\n  return j;\n});\nconst insertedRecords = outcomes.filter((r) => r.outcome === 'INSERTED');\nreturn [{\n  json: {\n    outcomes,\n    inserted_records: insertedRecords,\n    has_inserted: insertedRecords.length > 0\n  }\n}];"
+      },
+      "id": "wf1-envelope",
+      "name": "Build Execution Envelope",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1360, 280]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.has_inserted }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "wf1-has-inserted-if",
+      "name": "Has Inserted Records?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [1560, 280]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const envelope = $('Build Execution Envelope').first().json;\nreturn (envelope.inserted_records || []).map((r) => ({ json: r }));"
+      },
+      "id": "wf1-expand-inserted",
+      "name": "Expand Inserted Records",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1760, 180]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ $env.GOOGLE_SPREADSHEET_ID }}"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "={{ $env.GOOGLE_SHEET_ATTENDANCE_TAB || 'Attendance_Log' }}"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Attendance_ID": "={{ $json.attendance_id }}",
+            "Date": "={{ $json.attendance_date }}",
+            "IA_Number": "={{ $json.ia_number }}",
+            "Student_Name": "={{ $json.student_name }}",
+            "Batch_Code": "={{ $json.batch_code }}",
+            "Status": "={{ $json.effective_status }}",
+            "Parent_Alert_Sent": "FALSE"
+          }
+        }
+      },
+      "id": "wf1-gsheet-append",
+      "name": "Sync Row to Attendance_Log Sheet",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [1960, 180],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "continueOnFail": true,
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "GOOGLE_SHEETS_CREDENTIAL",
+          "name": "Google Sheets Phase 2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE phase2_attendance_log\nSET sheet_synced = ($2::text IS NULL),\n    sheet_sync_attempts = sheet_sync_attempts + 1,\n    sheet_last_error = $2,\n    sheet_synced_at = CASE WHEN $2::text IS NULL THEN NOW() ELSE sheet_synced_at END,\n    updated_at = NOW()\nWHERE attendance_id = $1\nRETURNING attendance_id, sheet_synced, sheet_last_error;",
+        "options": {
+          "queryReplacement": "={{ [$('Expand Inserted Records').item.json.attendance_id, $json.error ? String($json.error.message || $json.error).replace(/postgres(?:ql)?:\\/\\/[^\\s'\"]+/gi, '[REDACTED_DB_URL]').slice(0, 500) : null] }}"
+        }
+      },
+      "id": "wf1-record-sheet",
+      "name": "Record Sheet Sync Result",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2160, 180],
+      "retryOnFail": false,
+      "continueOnFail": true,
+      "alwaysOutputData": true,
+      "credentials": {
+        "postgres": {
+          "id": "POSTGRES_PHASE2_CREDENTIAL",
+          "name": "Intellekt Testing Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const inserted = $('Expand Inserted Records').all();\nreturn inserted.map((i) => ({ json: i.json }));"
+      },
+      "id": "wf1-prep-wf3",
+      "name": "Prepare WF3 Payloads",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2360, 180]
+    },
+    {
+      "parameters": {
+        "workflowId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "Phase 2 - WF3 Low Attendance Monitoring"
+        }
+      },
+      "id": "wf1-call-wf3",
+      "name": "Trigger WF3 Low Attendance Check",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.1,
+      "position": [2560, 180],
+      "continueOnFail": true,
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const inserted = $('Expand Inserted Records').all().map((i) => i.json);\nconst absent = inserted.filter((r) => r.effective_status === 'Absent');\nreturn [{\n  json: {\n    has_absent: absent.length > 0,\n    absent_records: absent\n  }\n}];"
+      },
+      "id": "wf1-check-absent",
+      "name": "Check Any Unexcused Absent",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2760, 180]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.has_absent }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "wf1-absent-if",
+      "name": "Any Unexcused Absent?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [2960, 180]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const absentState = $('Check Any Unexcused Absent').first().json;\nreturn (absentState.absent_records || []).map((r) => ({ json: r }));"
+      },
+      "id": "wf1-expand-absent",
+      "name": "Expand Absent Records",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [3160, 120]
+    },
+    {
+      "parameters": {
+        "workflowId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "Phase 2 - WF2 Absentee WhatsApp Notifications"
+        }
+      },
+      "id": "wf1-call-wf2",
+      "name": "Trigger WF2 Absentee Notification",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.1,
+      "position": [3360, 120],
+      "continueOnFail": true,
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const envelope = $('Build Execution Envelope').first().json;\nconst outcomes = envelope.outcomes || [];\nconst inserted = outcomes.filter((r) => r.outcome === 'INSERTED');\nconst duplicates = outcomes.filter((r) => r.outcome === 'DUPLICATE');\nconst missingMeta = outcomes.filter((r) => r.outcome === 'MISSING_BATCH_METADATA');\nconst notFound = outcomes.filter((r) => r.outcome === 'STUDENT_NOT_FOUND');\nconst validationErrors = missingMeta.length + notFound.length;\n\nconst safeReadAll = (nodeName) => {\n  try {\n    return $(nodeName).all().map((i) => i.json || {});\n  } catch (_) {\n    return [];\n  }\n};\n\nconst sideEffectErrors = [];\nlet sheetsFailed = 0;\nlet wf3Failed = 0;\nlet wf2Failed = 0;\n\nif (envelope.has_inserted) {\n  const sheetRows = safeReadAll('Record Sheet Sync Result');\n  for (const sr of sheetRows) {\n    if (sr.error) {\n      sheetsFailed += 1;\n      sideEffectErrors.push({ component: 'google_sheets', attendance_id: sr.attendance_id || null, message: String(sr.error.message || sr.error) });\n    } else if (sr.sheet_synced === false) {\n      sheetsFailed += 1;\n      sideEffectErrors.push({ component: 'google_sheets', attendance_id: sr.attendance_id || null, message: sr.sheet_last_error || 'Sheet sync failed' });\n    }\n  }\n  const wf3Rows = safeReadAll('Trigger WF3 Low Attendance Check');\n  for (const w3 of wf3Rows) {\n    if (w3.error) {\n      wf3Failed += 1;\n      sideEffectErrors.push({ component: 'wf3', message: String(w3.error.message || w3.error) });\n    }\n  }\n  if (inserted.some((r) => r.effective_status === 'Absent')) {\n    const wf2Rows = safeReadAll('Trigger WF2 Absentee Notification');\n    for (const w2 of wf2Rows) {\n      if (w2.error) {\n        wf2Failed += 1;\n        sideEffectErrors.push({ component: 'wf2', message: String(w2.error.message || w2.error) });\n      }\n    }\n  }\n}\n\nlet httpStatus = 200;\nlet status = 'processed';\nif (outcomes.length > 0 && validationErrors === outcomes.length) {\n  httpStatus = 400;\n  status = 'validation_error';\n} else if (validationErrors > 0) {\n  httpStatus = 200;\n  status = 'partial_success';\n} else if (inserted.length === 0 && duplicates.length === outcomes.length) {\n  httpStatus = 200;\n  status = 'skipped_duplicate';\n} else if (sideEffectErrors.length > 0) {\n  httpStatus = 200;\n  status = 'processed_with_side_effect_warnings';\n}\n\nconst results = outcomes.map((r) => {\n  if (r.outcome === 'INSERTED') {\n    return { ia_number: r.ia_number, outcome: r.outcome, attendance_id: r.attendance_id, effective_status: r.effective_status, duplicate: false };\n  }\n  if (r.outcome === 'DUPLICATE') {\n    return { ia_number: r.ia_number, outcome: r.outcome, attendance_id: r.attendance_id, duplicate: true };\n  }\n  return { ia_number: r.ia_number, outcome: r.outcome, attendance_id: null, missing_fields: r.missing_fields || [] };\n});\n\nconst body = {\n  status,\n  summary: {\n    total: outcomes.length,\n    inserted: inserted.length,\n    skipped_duplicate: duplicates.length,\n    validation_errors: validationErrors,\n    missing_batch_metadata: missingMeta.length,\n    student_not_found: notFound.length,\n    side_effect_warnings: sideEffectErrors.length\n  },\n  results,\n  side_effects: {\n    sheets_failed: sheetsFailed,\n    wf3_failed: wf3Failed,\n    wf2_failed: wf2Failed,\n    ...(sideEffectErrors.length > 0 ? { errors: sideEffectErrors } : {})\n  }\n};\n\nif (outcomes.length === 1 && validationErrors === 0) {\n  body.attendance_id = results[0].attendance_id;\n  body.duplicate = results[0].duplicate;\n  if (results[0].outcome === 'INSERTED') {\n    body.effective_status = results[0].effective_status;\n  }\n}\n\nreturn [{ json: { _http_status: httpStatus, body } }];"
+      },
+      "id": "wf1-aggregate",
+      "name": "Aggregate Webhook Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [3560, 280]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json._http_status === 400 }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "wf1-is-400-if",
+      "name": "Is Validation Failure (400)?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [3760, 280]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json.body) }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "wf1-200",
+      "name": "Respond 200 Attendance Result",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [3980, 220]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json.body) }}",
+        "options": {
+          "responseCode": 400
+        }
+      },
+      "id": "wf1-400",
+      "name": "Respond 400 Validation Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [3980, 420]
+    }
+  ],
+  "connections": {
+    "Webhook Session Conducted": {
+      "main": [[{ "node": "Auth & Validate Conducted Session", "type": "main", "index": 0 }]]
+    },
+    "Auth & Validate Conducted Session": {
+      "main": [[{ "node": "Session Request Authorized?", "type": "main", "index": 0 }]]
+    },
+    "Session Request Authorized?": {
+      "main": [
+        [{ "node": "Register Conducted Session", "type": "main", "index": 0 }],
+        [{ "node": "Respond 401 Unauthorized", "type": "main", "index": 0 }]
+      ]
+    },
+    "Register Conducted Session": {
+      "main": [[{ "node": "Respond 200 Session Registered", "type": "main", "index": 0 }]]
+    },
+    "Webhook Attendance Submitted": {
+      "main": [[{ "node": "Verify Webhook Secret", "type": "main", "index": 0 }]]
+    },
+    "Verify Webhook Secret": {
+      "main": [[{ "node": "Is Authorized?", "type": "main", "index": 0 }]]
+    },
+    "Is Authorized?": {
+      "main": [
+        [{ "node": "Validate & Build Attendance ID", "type": "main", "index": 0 }],
+        [{ "node": "Respond 401 Unauthorized", "type": "main", "index": 0 }]
+      ]
+    },
+    "Validate & Build Attendance ID": {
+      "main": [[{ "node": "Is Payload Valid?", "type": "main", "index": 0 }]]
+    },
+    "Is Payload Valid?": {
+      "main": [
+        [{ "node": "Insert Idempotent Attendance Log", "type": "main", "index": 0 }],
+        [{ "node": "Respond 400 Validation Error", "type": "main", "index": 0 }]
+      ]
+    },
+    "Insert Idempotent Attendance Log": {
+      "main": [[{ "node": "Build Execution Envelope", "type": "main", "index": 0 }]]
+    },
+    "Build Execution Envelope": {
+      "main": [[{ "node": "Has Inserted Records?", "type": "main", "index": 0 }]]
+    },
+    "Has Inserted Records?": {
+      "main": [
+        [{ "node": "Expand Inserted Records", "type": "main", "index": 0 }],
+        [{ "node": "Aggregate Webhook Response", "type": "main", "index": 0 }]
+      ]
+    },
+    "Expand Inserted Records": {
+      "main": [[{ "node": "Sync Row to Attendance_Log Sheet", "type": "main", "index": 0 }]]
+    },
+    "Sync Row to Attendance_Log Sheet": {
+      "main": [[{ "node": "Record Sheet Sync Result", "type": "main", "index": 0 }]]
+    },
+    "Record Sheet Sync Result": {
+      "main": [[{ "node": "Prepare WF3 Payloads", "type": "main", "index": 0 }]]
+    },
+    "Prepare WF3 Payloads": {
+      "main": [[{ "node": "Trigger WF3 Low Attendance Check", "type": "main", "index": 0 }]]
+    },
+    "Trigger WF3 Low Attendance Check": {
+      "main": [[{ "node": "Check Any Unexcused Absent", "type": "main", "index": 0 }]]
+    },
+    "Check Any Unexcused Absent": {
+      "main": [[{ "node": "Any Unexcused Absent?", "type": "main", "index": 0 }]]
+    },
+    "Any Unexcused Absent?": {
+      "main": [
+        [{ "node": "Expand Absent Records", "type": "main", "index": 0 }],
+        [{ "node": "Aggregate Webhook Response", "type": "main", "index": 0 }]
+      ]
+    },
+    "Expand Absent Records": {
+      "main": [[{ "node": "Trigger WF2 Absentee Notification", "type": "main", "index": 0 }]]
+    },
+    "Trigger WF2 Absentee Notification": {
+      "main": [[{ "node": "Aggregate Webhook Response", "type": "main", "index": 0 }]]
+    },
+    "Aggregate Webhook Response": {
+      "main": [[{ "node": "Is Validation Failure (400)?", "type": "main", "index": 0 }]]
+    },
+    "Is Validation Failure (400)?": {
+      "main": [
+        [{ "node": "Respond 400 Validation Error", "type": "main", "index": 0 }],
+        [{ "node": "Respond 200 Attendance Result", "type": "main", "index": 0 }]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "errorWorkflow": "WF8_ERROR_HANDLING_MONITORING"
+  }
+}

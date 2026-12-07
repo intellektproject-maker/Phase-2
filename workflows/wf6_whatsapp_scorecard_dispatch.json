@@ -1,0 +1,492 @@
+{
+  "name": "Phase 2 - WF6 WhatsApp Scorecard Dispatch",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## WF6: WhatsApp Scorecard Dispatch & Delivery ACK Handler\n- Looks up separate parent_phone and student_phone from phase2_student_contacts\n- Builds separate idempotency keys including recipient_role & message_type=scorecard_pdf\n- Enforces WHATSAPP_DRY_RUN=true by default\n- Includes secondary webhook /whatsapp-status for delivery ACK tracking",
+        "height": 220,
+        "width": 460
+      },
+      "id": "wf6-note",
+      "name": "Workflow Documentation",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [140, 20]
+    },
+    {
+      "parameters": {},
+      "id": "wf6-trigger",
+      "name": "Execute Workflow Trigger",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [140, 300]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const items = $input.all();\nconst envDryRun = String($env.WHATSAPP_DRY_RUN ?? 'true').trim().toLowerCase() !== 'false';\nconst rawProvider = String($env.WHATSAPP_PROVIDER ?? '').trim().toLowerCase();\nconst provider = envDryRun ? (rawProvider || 'dry_run') : rawProvider;\nconst wahaBaseUrl = String($env.WAHA_BASE_URL || '').trim().replace(/\\/+$/, '');\nconst liveAllowed = !envDryRun && provider === 'waha' && Boolean(wahaBaseUrl);\nconst dryRun = !liveAllowed;\nconst gatewayProvider = envDryRun ? 'dry_run' : (provider || 'dry_run');\n\nlet blockReason = null;\nif (!envDryRun && provider !== 'dry_run') {\n  if (!provider) blockReason = 'Missing WHATSAPP_PROVIDER (expected waha)';\n  else if (provider !== 'waha') blockReason = `Unsupported WHATSAPP_PROVIDER: ${provider}`;\n  else if (!wahaBaseUrl) blockReason = 'Missing WAHA_BASE_URL for live waha dispatch';\n}\nconst configBlocked = !envDryRun && provider !== 'dry_run' && !liveAllowed;\n\nconst sanitizeFilename = (rawName, testId, iaNumber) => {\n  const candidate = String(rawName || '').trim();\n  const base = candidate || `${String(testId || 'exam').trim()}_${String(iaNumber || 'student').trim()}_scorecard.pdf`;\n  const clean = base.replace(/[^A-Za-z0-9._-]+/g, '_').replace(/\\.{2,}/g, '_').replace(/_+/g, '_').replace(/^[_.-]+|[_.-]+$/g, '');\n  return clean || 'scorecard.pdf';\n};\n\nconst validStudents = [];\nconst invalidOutcomes = [];\n\nfor (let idx = 0; idx < items.length; idx++) {\n  const item = items[idx] || {};\n  const j = item.json || {};\n  const testId = String(j.test_id ?? '').trim();\n  const iaNumber = String(j.ia_number ?? '').trim();\n  const pdfBin = item.binary && item.binary.scorecard_pdf;\n  if (!testId || !iaNumber) {\n    invalidOutcomes.push({\n      ia_number: iaNumber || null,\n      test_id: testId || null,\n      recipient_role: 'all',\n      outcome: 'VALIDATION_ERROR',\n      sent: false,\n      error: 'Missing required test_id or ia_number'\n    });\n    continue;\n  }\n  if (j.is_absent === true || String(j.is_absent).toLowerCase() === 'true') {\n    invalidOutcomes.push({\n      ia_number: iaNumber,\n      test_id: testId,\n      recipient_role: 'all',\n      outcome: 'ABSENT_SKIPPED',\n      sent: false,\n      error: 'Absent student is not eligible for scorecard dispatch'\n    });\n    continue;\n  }\n  if (!pdfBin || !pdfBin.data) {\n    invalidOutcomes.push({\n      ia_number: iaNumber,\n      test_id: testId,\n      recipient_role: 'all',\n      outcome: 'MISSING_PDF_BINARY',\n      sent: false,\n      error: 'Missing binary.scorecard_pdf payload'\n    });\n    continue;\n  }\n  validStudents.push({\n    ...j,\n    test_id: testId,\n    ia_number: iaNumber,\n    pdf_filename: sanitizeFilename(j.pdf_filename || pdfBin.fileName, testId, iaNumber),\n    subject_name: String(j.subject_name ?? 'Examination').trim() || 'Examination',\n    _trigger_index: idx\n  });\n}\n\nreturn [{\n  json: {\n    valid_students: validStudents,\n    invalid_outcomes: invalidOutcomes,\n    has_valid_students: validStudents.length > 0,\n    env_dry_run: envDryRun,\n    provider,\n    waha_base_url: wahaBaseUrl,\n    live_allowed: liveAllowed,\n    dry_run: dryRun,\n    config_blocked: configBlocked,\n    block_reason: blockReason,\n    gateway_provider: gatewayProvider,\n    total_received: items.length\n  }\n}];"
+      },
+      "id": "wf6-validate-inputs",
+      "name": "Validate Incoming Scorecard Items",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [320, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.has_valid_students }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "wf6-has-valid-if",
+      "name": "Has Valid Scorecard Items?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [520, 300]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const env = $('Validate Incoming Scorecard Items').first().json;\nconst triggerItems = $('Execute Workflow Trigger').all();\nreturn (env.valid_students || []).map((s) => {\n  const trig = triggerItems[s._trigger_index] || {};\n  const pdfBin = trig.binary && trig.binary.scorecard_pdf;\n  if (!pdfBin || !pdfBin.data) {\n    throw new Error(`Lost binary.scorecard_pdf for ${s.ia_number} (${s.test_id})`);\n  }\n  return {\n    json: s,\n    binary: {\n      scorecard_pdf: {\n        ...pdfBin,\n        mimeType: pdfBin.mimeType || 'application/pdf',\n        fileName: s.pdf_filename\n      }\n    }\n  };\n});"
+      },
+      "id": "wf6-expand-students",
+      "name": "Expand Valid Student Inputs",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [720, 220]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT\n  $1::varchar AS req_ia_number,\n  $2::varchar AS req_test_id,\n  $3::integer AS req_trigger_index,\n  sc.parent_phone,\n  sc.student_phone,\n  (sc.ia_number IS NOT NULL) AS contact_found\nFROM (SELECT 1) AS driver\nLEFT JOIN phase2_student_contacts sc\n  ON UPPER(TRIM(sc.ia_number)) = UPPER(TRIM($1))\nLIMIT 1;",
+        "options": {
+          "queryReplacement": "={{ [$json.ia_number, $json.test_id, $json._trigger_index] }}"
+        }
+      },
+      "id": "wf6-contacts",
+      "name": "Fetch Parent & Student Phones",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [920, 220],
+      "credentials": {
+        "postgres": {
+          "id": "POSTGRES_PHASE2_CREDENTIAL",
+          "name": "Intellekt Testing Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const env = $('Validate Incoming Scorecard Items').first().json;\nconst studentItems = $('Expand Valid Student Inputs').all();\nconst contactRows = $input.all().map((i) => i.json || {});\n\nconst byTrigIdx = new Map();\nconst byKey = new Map();\nfor (const si of studentItems) {\n  byTrigIdx.set(si.json._trigger_index, si);\n  byKey.set(`${si.json.test_id}::${si.json.ia_number.toUpperCase()}`, si);\n}\n\nconst normPhone = (raw) => {\n  const rawStr = String(raw ?? '').trim();\n  if (!rawStr) return { empty: true, valid: false, e164: null, masked: '[NO_PHONE]' };\n  let d = rawStr.replace(/[^\\d+]/g, '');\n  if (d.startsWith('+')) {\n    d = d.slice(1).replace(/\\D/g, '');\n  } else {\n    d = d.replace(/\\D/g, '');\n    if (d.startsWith('0') && d.length === 11) d = '91' + d.slice(1);\n    else if (d.length === 10) d = '91' + d;\n  }\n  const masked = d.length > 4 ? '******' + d.slice(-4) : (d ? '****' : '[INVALID_PHONE]');\n  if (d.length < 10 || d.length > 15) {\n    return { empty: false, valid: false, e164: null, masked };\n  }\n  return { empty: false, valid: true, e164: '+' + d, masked };\n};\n\nconst evaluated = [];\nconst reserveItems = [];\n\nfor (let i = 0; i < contactRows.length; i++) {\n  const c = contactRows[i] || {};\n  const srcItem = (Number.isInteger(c.req_trigger_index) && byTrigIdx.get(c.req_trigger_index))\n    || (c.req_test_id && c.req_ia_number && byKey.get(`${c.req_test_id}::${String(c.req_ia_number).trim().toUpperCase()}`))\n    || studentItems[i];\n  if (!srcItem) {\n    throw new Error(`Unable to match contact lookup row ${i} back to valid student item`);\n  }\n  const item = srcItem.json;\n  const pdfBin = srcItem.binary && srcItem.binary.scorecard_pdf;\n  if (!pdfBin || !pdfBin.data) {\n    evaluated.push({\n      ia_number: item.ia_number,\n      test_id: item.test_id,\n      recipient_role: 'all',\n      outcome: 'MISSING_PDF_BINARY',\n      sent: false,\n      error: 'Missing scorecard_pdf binary during contact expansion'\n    });\n    continue;\n  }\n  if (c.contact_found === false) {\n    evaluated.push({\n      ia_number: item.ia_number,\n      test_id: item.test_id,\n      recipient_role: 'all',\n      outcome: 'MISSING_CONTACTS',\n      sent: false,\n      error: `No contact record found in phase2_student_contacts for ${item.ia_number}`\n    });\n    continue;\n  }\n\n  const roles = [\n    ['parent', c.parent_phone],\n    ['student', c.student_phone]\n  ];\n  let validCountForStudent = 0;\n  const studentPendingInvalid = [];\n\n  for (const [role, rawPhone] of roles) {\n    const p = normPhone(rawPhone);\n    if (!p.valid) {\n      studentPendingInvalid.push({\n        ia_number: item.ia_number,\n        test_id: item.test_id,\n        recipient_role: role,\n        recipient_masked: p.masked,\n        empty: p.empty\n      });\n      continue;\n    }\n    validCountForStudent += 1;\n    const idempotencyKey = `wa:WF6:${item.test_id}:${item.ia_number}:${role.toUpperCase()}:SCORECARD_PDF`;\n    if (env.config_blocked) {\n      evaluated.push({\n        ia_number: item.ia_number,\n        test_id: item.test_id,\n        student_name: item.student_name,\n        recipient_role: role,\n        recipient_masked: p.masked,\n        pdf_filename: item.pdf_filename,\n        idempotency_key: idempotencyKey,\n        outcome: 'LIVE_SEND_BLOCKED',\n        delivery_status: 'blocked',\n        sent: false,\n        error: env.block_reason\n      });\n      continue;\n    }\n    const envelope = {\n      ...item,\n      recipient_role: role,\n      recipient_e164: p.e164,\n      recipient_masked: p.masked,\n      dry_run: env.dry_run,\n      gateway_provider: env.gateway_provider,\n      idempotency_key: idempotencyKey\n    };\n    evaluated.push({\n      ia_number: item.ia_number,\n      test_id: item.test_id,\n      student_name: item.student_name,\n      recipient_role: role,\n      recipient_masked: p.masked,\n      pdf_filename: item.pdf_filename,\n      idempotency_key: idempotencyKey,\n      dry_run: env.dry_run,\n      outcome: 'ELIGIBLE'\n    });\n    reserveItems.push({ json: envelope, binary: { scorecard_pdf: pdfBin } });\n  }\n\n  for (const inv of studentPendingInvalid) {\n    if (validCountForStudent === 0) {\n      evaluated.push({\n        ia_number: inv.ia_number,\n        test_id: inv.test_id,\n        recipient_role: inv.recipient_role,\n        recipient_masked: inv.recipient_masked,\n        outcome: 'INVALID_OR_MISSING_PHONE',\n        sent: false,\n        error: `No valid parent or student phone for ${inv.ia_number}`\n      });\n    } else if (!inv.empty) {\n      evaluated.push({\n        ia_number: inv.ia_number,\n        test_id: inv.test_id,\n        recipient_role: inv.recipient_role,\n        recipient_masked: inv.recipient_masked,\n        outcome: 'INVALID_OR_MISSING_PHONE',\n        sent: false,\n        error: `Invalid ${inv.recipient_role} phone for ${inv.ia_number}`\n      });\n    } else {\n      evaluated.push({\n        ia_number: inv.ia_number,\n        test_id: inv.test_id,\n        recipient_role: inv.recipient_role,\n        recipient_masked: inv.recipient_masked,\n        outcome: 'NO_PHONE_SKIPPED',\n        sent: false\n      });\n    }\n  }\n}\n\nreturn [{\n  json: {\n    evaluated,\n    reserve_items: reserveItems.map((r) => r.json),\n    has_reserve: reserveItems.length > 0,\n    dry_run: env.dry_run,\n    config_blocked: env.config_blocked\n  }\n}];"
+      },
+      "id": "wf6-expand",
+      "name": "Prepare Parent & Student Envelopes",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1120, 220]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.has_reserve }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "wf6-has-reserve-if",
+      "name": "Any Eligible Recipients to Reserve?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [1320, 220]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const state = $('Prepare Parent & Student Envelopes').first().json;\nconst studentItems = $('Expand Valid Student Inputs').all();\nconst byTrigIdx = new Map(studentItems.map((si) => [si.json._trigger_index, si]));\nconst byKey = new Map(studentItems.map((si) => [`${si.json.test_id}::${si.json.ia_number.toUpperCase()}`, si]));\n\nreturn (state.reserve_items || []).map((r) => {\n  const srcItem = byTrigIdx.get(r._trigger_index) || byKey.get(`${r.test_id}::${String(r.ia_number).toUpperCase()}`);\n  if (!srcItem || !srcItem.binary || !srcItem.binary.scorecard_pdf) {\n    throw new Error(`Missing scorecard_pdf binary when expanding reservation for ${r.ia_number} (${r.recipient_role})`);\n  }\n  return {\n    json: r,\n    binary: {\n      scorecard_pdf: srcItem.binary.scorecard_pdf\n    }\n  };\n});"
+      },
+      "id": "wf6-expand-reserve",
+      "name": "Expand Recipients for Reservation",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1520, 140]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH res AS (\n  INSERT INTO phase2_whatsapp_dispatch (\n    idempotency_key, workflow_name, ia_number, recipient_role,\n    recipient_phone_masked, message_type, gateway_provider, delivery_status\n  )\n  VALUES ($1, 'WF6', $2, $3, $4, 'scorecard_pdf', $5, $6)\n  ON CONFLICT (idempotency_key) DO NOTHING\n  RETURNING id, delivery_status\n)\nSELECT\n  (res.id IS NOT NULL) AS reserved_new,\n  COALESCE(res.id, existing.id) AS dispatch_id,\n  COALESCE(res.delivery_status, existing.delivery_status) AS delivery_status,\n  $1::varchar AS idempotency_key,\n  $2::varchar AS ia_number,\n  $7::varchar AS test_id,\n  $3::varchar AS recipient_role,\n  $4::varchar AS recipient_masked,\n  $8::boolean AS dry_run\nFROM (SELECT 1) AS driver\nLEFT JOIN res ON TRUE\nLEFT JOIN phase2_whatsapp_dispatch existing\n  ON res.id IS NULL AND existing.idempotency_key = $1;",
+        "options": {
+          "queryReplacement": "={{ [$json.idempotency_key, $json.ia_number, $json.recipient_role, $json.recipient_masked, $json.gateway_provider, $json.dry_run ? 'dry_run' : 'pending', $json.test_id, $json.dry_run] }}"
+        }
+      },
+      "id": "wf6-reserve",
+      "name": "Reserve Idempotent PDF Dispatch",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1720, 140],
+      "credentials": {
+        "postgres": {
+          "id": "POSTGRES_PHASE2_CREDENTIAL",
+          "name": "Intellekt Testing Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const reservations = $input.all().map((i) => i.json || {});\nconst expanded = $('Expand Recipients for Reservation').all();\nconst byKey = new Map(expanded.map((e) => [e.json.idempotency_key, e]));\n\nconst env = $('Validate Incoming Scorecard Items').first().json;\nconst liveSends = [];\n\nfor (const res of reservations) {\n  if (res.reserved_new === true && res.dispatch_id && !env.dry_run && env.live_allowed) {\n    const origItem = byKey.get(res.idempotency_key);\n    if (!origItem || !origItem.binary || !origItem.binary.scorecard_pdf) {\n      throw new Error(`Missing scorecard_pdf binary after DB reservation for ${res.idempotency_key}`);\n    }\n    liveSends.push({\n      ...origItem.json,\n      dispatch_id: res.dispatch_id,\n      reserved_new: true,\n      delivery_status: res.delivery_status\n    });\n  }\n}\n\nreturn [{\n  json: {\n    reservations,\n    live_sends: liveSends,\n    has_live_sends: liveSends.length > 0,\n    dry_run: env.dry_run\n  }\n}];"
+      },
+      "id": "wf6-filter-reserved",
+      "name": "Filter Newly Reserved Dispatches & Reattach Binary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1920, 140]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.has_live_sends }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "wf6-dryrun-if",
+      "name": "Live Send Enabled (Not Dry Run)?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [2120, 140]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const state = $('Filter Newly Reserved Dispatches & Reattach Binary').first().json;\nconst expanded = $('Expand Recipients for Reservation').all();\nconst byKey = new Map(expanded.map((e) => [e.json.idempotency_key, e]));\n\nreturn (state.live_sends || []).map((r, idx) => {\n  const srcItem = byKey.get(r.idempotency_key);\n  if (!srcItem || !srcItem.binary || !srcItem.binary.scorecard_pdf || !srcItem.binary.scorecard_pdf.data) {\n    throw new Error(`Missing scorecard_pdf binary for live WAHA dispatch ${r.idempotency_key}`);\n  }\n  return {\n    json: { ...r, _live_index: idx },\n    binary: {\n      scorecard_pdf: {\n        ...srcItem.binary.scorecard_pdf,\n        mimeType: srcItem.binary.scorecard_pdf.mimeType || 'application/pdf',\n        fileName: r.pdf_filename\n      }\n    }\n  };\n});"
+      },
+      "id": "wf6-expand-live",
+      "name": "Expand Live Sends with PDF Binary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2320, 80]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ String($env.WAHA_BASE_URL || '').replace(/\\/+$/, '') + '/api/sendFile' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Api-Key",
+              "value": "={{ $env.WAHA_API_KEY }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ session: $env.WAHA_SESSION || 'default', chatId: $json.recipient_e164.replace('+','') + '@c.us', file: { mimetype: $binary.scorecard_pdf.mimeType || 'application/pdf', filename: $json.pdf_filename, data: $binary.scorecard_pdf.data }, caption: `Intellekt Academy Scorecard - ${$json.subject_name} (${$json.test_id})` }) }}",
+        "options": {}
+      },
+      "id": "wf6-waha-pdf",
+      "name": "WhatsApp Adapter Send PDF",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2520, 80],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const sentInputs = $('Expand Live Sends with PDF Binary').all();\nconst wahaOut = $input.all();\n\nconst sanitizeErr = (raw) => String(raw || 'WAHA gateway request failed')\n  .replace(/postgres(?:ql)?:\\/\\/[^\\s'\"]+/gi, '[REDACTED_DB_URL]')\n  .replace(/(Bearer\\s+)[A-Za-z0-9\\-._~+/]+=*/gi, '$1[REDACTED_TOKEN]')\n  .replace(/([A-Za-z0-9_]*(?:password|secret|token|api_key|apikey)[A-Za-z0-9_]*\\s*[:=]\\s*)[^\\s,;]+/gi, '$1[REDACTED]')\n  .replace(/(\\+?\\d[\\d\\s-]{7,}\\d)/g, (m) => {\n    const d = m.replace(/\\D/g, '');\n    return d.length <= 4 ? '****' : '******' + d.slice(-4);\n  })\n  .slice(0, 500);\n\nconst paired = [];\nfor (let i = 0; i < wahaOut.length; i++) {\n  const out = wahaOut[i] || {};\n  const j = out.json || {};\n  const p = Array.isArray(out.pairedItem) ? out.pairedItem[0] : out.pairedItem;\n  const idx = p && Number.isInteger(p.item) && p.item >= 0 && p.item < sentInputs.length ? p.item : i;\n  const src = sentInputs[idx]?.json;\n  if (!src) {\n    throw new Error(`Unable to pair WAHA result index ${i} with live send item`);\n  }\n  const hasErr = Boolean(j.error);\n  const gwMsgId = hasErr ? null : (String(j.id || j.message_id || (j.key && j.key.id) || '').trim() || null);\n  const sanitizedError = hasErr\n    ? sanitizeErr(j.error.message || j.error)\n    : (!gwMsgId ? 'WAHA gateway did not return a message ID' : null);\n\n  paired.push({\n    json: {\n      dispatch_id: src.dispatch_id,\n      idempotency_key: src.idempotency_key,\n      ia_number: src.ia_number,\n      test_id: src.test_id,\n      recipient_role: src.recipient_role,\n      recipient_masked: src.recipient_masked,\n      pdf_filename: src.pdf_filename,\n      gateway_message_id: sanitizedError ? null : gwMsgId,\n      sanitized_error: sanitizedError\n    }\n  });\n}\nreturn paired;"
+      },
+      "id": "wf6-pair-delivery",
+      "name": "Pair Delivery Result with Dispatch ID",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2720, 80]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE phase2_whatsapp_dispatch\nSET delivery_status = CASE WHEN $3::text IS NULL THEN 'sent' ELSE 'failed' END,\n    gateway_message_id = CASE WHEN $3::text IS NULL THEN COALESCE($2, gateway_message_id) ELSE gateway_message_id END,\n    sent_at = CASE WHEN $3::text IS NULL THEN NOW() ELSE sent_at END,\n    retry_count = CASE WHEN $3::text IS NULL THEN retry_count ELSE retry_count + 1 END,\n    last_error = $3,\n    updated_at = NOW()\nWHERE id = $1\nRETURNING id AS dispatch_id, ia_number, recipient_role, delivery_status, gateway_message_id, retry_count, sent_at, last_error;",
+        "options": {
+          "queryReplacement": "={{ [$json.dispatch_id, $json.gateway_message_id, $json.sanitized_error] }}"
+        }
+      },
+      "id": "wf6-record-dispatch",
+      "name": "Record PDF Delivery Result",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2920, 80],
+      "continueOnFail": true,
+      "alwaysOutputData": true,
+      "credentials": {
+        "postgres": {
+          "id": "POSTGRES_PHASE2_CREDENTIAL",
+          "name": "Intellekt Testing Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const safeAll = (name) => {\n  try {\n    return $(name).all().map((i) => i.json || {});\n  } catch (_) {\n    return [];\n  }\n};\nconst redact = (raw) => String(raw || 'Database error recording dispatch')\n  .replace(/postgres(?:ql)?:\\/\\/[^\\s'\"]+/gi, '[REDACTED_DB_URL]')\n  .replace(/(\\+?\\d[\\d\\s-]{7,}\\d)/g, (m) => {\n    const d = m.replace(/\\D/g, '');\n    return d.length <= 4 ? '****' : '******' + d.slice(-4);\n  })\n  .slice(0, 500);\n\nconst init = $('Validate Incoming Scorecard Items').first().json;\nconst outcomes = [...(init.invalid_outcomes || [])];\n\nconst prepList = safeAll('Prepare Parent & Student Envelopes');\nconst evaluated = prepList.length > 0 ? (prepList[0].evaluated || []) : [];\nconst reservations = safeAll('Reserve Idempotent PDF Dispatch');\nconst resByKey = new Map(reservations.map((r) => [r.idempotency_key, r]));\n\nconst pairedLive = safeAll('Pair Delivery Result with Dispatch ID');\nconst pairedByDispatch = new Map(pairedLive.map((p) => [p.dispatch_id, p]));\nconst dbDeliveryRows = safeAll('Record PDF Delivery Result');\nconst dbByDispatch = new Map();\ndbDeliveryRows.forEach((row, idx) => {\n  const dId = row.dispatch_id || (pairedLive[idx] && pairedLive[idx].dispatch_id);\n  if (dId) dbByDispatch.set(dId, row);\n});\n\nfor (const ev of evaluated) {\n  if (ev.outcome !== 'ELIGIBLE') {\n    outcomes.push(ev);\n    continue;\n  }\n  const res = resByKey.get(ev.idempotency_key);\n  if (!res || res.reserved_new !== true) {\n    outcomes.push({\n      ia_number: ev.ia_number,\n      test_id: ev.test_id,\n      recipient_role: ev.recipient_role,\n      recipient_masked: ev.recipient_masked,\n      pdf_filename: ev.pdf_filename,\n      dispatch_id: res ? res.dispatch_id : null,\n      outcome: 'DUPLICATE_SKIPPED',\n      delivery_status: res ? res.delivery_status : 'duplicate',\n      sent: false\n    });\n    continue;\n  }\n  if (ev.dry_run) {\n    outcomes.push({\n      ia_number: ev.ia_number,\n      test_id: ev.test_id,\n      recipient_role: ev.recipient_role,\n      recipient_masked: ev.recipient_masked,\n      pdf_filename: ev.pdf_filename,\n      dispatch_id: res.dispatch_id,\n      outcome: 'DRY_RUN',\n      delivery_status: 'dry_run',\n      sent: false\n    });\n    continue;\n  }\n  const dbRow = dbByDispatch.get(res.dispatch_id) || {};\n  const pairRow = pairedByDispatch.get(res.dispatch_id) || {};\n  if (dbRow.error) {\n    outcomes.push({\n      ia_number: ev.ia_number,\n      test_id: ev.test_id,\n      recipient_role: ev.recipient_role,\n      recipient_masked: ev.recipient_masked,\n      pdf_filename: ev.pdf_filename,\n      dispatch_id: res.dispatch_id,\n      outcome: 'DB_RECORD_FAILED',\n      delivery_status: pairRow.sanitized_error ? 'failed' : 'pending',\n      sent: false,\n      error: redact(dbRow.error.message || dbRow.error)\n    });\n    continue;\n  }\n  const sentOk = dbRow.delivery_status === 'sent' && !pairRow.sanitized_error;\n  outcomes.push({\n    ia_number: ev.ia_number,\n    test_id: ev.test_id,\n    recipient_role: ev.recipient_role,\n    recipient_masked: ev.recipient_masked,\n    pdf_filename: ev.pdf_filename,\n    dispatch_id: res.dispatch_id,\n    outcome: sentOk ? 'SENT' : 'GATEWAY_FAILED',\n    delivery_status: dbRow.delivery_status || 'failed',\n    gateway_message_id: dbRow.gateway_message_id || null,\n    retry_count: Number(dbRow.retry_count || 0),\n    sent_at: dbRow.sent_at || null,\n    last_error: dbRow.last_error || pairRow.sanitized_error || null,\n    sent: sentOk,\n    ...(sentOk ? {} : { error: dbRow.last_error || pairRow.sanitized_error || 'WAHA dispatch failed' })\n  });\n}\n\nconst hardErrors = outcomes.filter((o) => o.error);\nlet status = 'completed';\nif (hardErrors.length > 0 && outcomes.some((o) => o.sent || o.outcome === 'DRY_RUN' || o.outcome === 'DUPLICATE_SKIPPED')) {\n  status = 'completed_with_failures';\n} else if (hardErrors.length > 0) {\n  status = 'failed';\n} else if (outcomes.some((o) => o.outcome === 'NO_PHONE_SKIPPED')) {\n  status = 'completed_with_warnings';\n}\n\nreturn [{\n  json: {\n    status,\n    dry_run: Boolean(init.dry_run),\n    total: outcomes.length,\n    sent: outcomes.filter((o) => o.outcome === 'SENT').length,\n    dry_run_count: outcomes.filter((o) => o.outcome === 'DRY_RUN').length,\n    duplicate_skipped: outcomes.filter((o) => o.outcome === 'DUPLICATE_SKIPPED').length,\n    blocked: outcomes.filter((o) => o.outcome === 'LIVE_SEND_BLOCKED').length,\n    failed: hardErrors.length,\n    outcomes,\n    ...(hardErrors.length > 0 ? { ia_number: hardErrors[0].ia_number, test_id: hardErrors[0].test_id, error: hardErrors.map((h) => `${h.recipient_role}:${h.ia_number}: ${h.error}`).join('; ') } : {})\n  }\n}];"
+      },
+      "id": "wf6-summary",
+      "name": "Summarize WF6 Outcomes",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [3140, 220]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "whatsapp-status",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "wf6-ack-webhook",
+      "name": "Webhook WhatsApp ACK Status",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [140, 560],
+      "webhookId": "phase2-whatsapp-status"
+    },
+    {
+      "parameters": {
+        "jsCode": "const req = $input.first().json || {};\nconst headers = req.headers || {};\nconst expected = String($env.PHASE2_WEBHOOK_SECRET || '').trim();\nconst provided = String(headers['x-webhook-secret'] || headers['X-Webhook-Secret'] || '').trim();\nconst authorized = Boolean(expected && provided && provided === expected);\nif (!authorized) {\n  return [{\n    json: {\n      _authorized: false,\n      _valid: false,\n      _http_status: 401,\n      body: { status: 'unauthorized' }\n    }\n  }];\n}\nconst body = req.body;\nconst fail400 = (msg) => [{\n  json: {\n    _authorized: true,\n    _valid: false,\n    _http_status: 400,\n    body: { status: 'validation_error', error: msg }\n  }\n}];\nif (!body || typeof body !== 'object' || Array.isArray(body)) {\n  return fail400('Request body must be a JSON object');\n}\nconst gatewayMessageId = String(body.gateway_message_id ?? '').trim();\nif (!gatewayMessageId || gatewayMessageId.length > 150) {\n  return fail400('gateway_message_id is required and must be at most 150 characters');\n}\nconst ackStatus = String(body.ack_status ?? '').trim().toLowerCase();\nif (!['sent', 'delivered', 'read', 'failed'].includes(ackStatus)) {\n  return fail400('ack_status must be one of: sent, delivered, read, failed');\n}\nreturn [{\n  json: {\n    _authorized: true,\n    _valid: true,\n    gateway_message_id: gatewayMessageId,\n    ack_status: ackStatus\n  }\n}];"
+      },
+      "id": "wf6-ack-auth",
+      "name": "Verify & Validate ACK Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [340, 560]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json._authorized }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "wf6-ack-auth-if",
+      "name": "Is ACK Authorized?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [540, 560]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\"status\":\"unauthorized\"}",
+        "options": {
+          "responseCode": 401
+        }
+      },
+      "id": "wf6-ack-401",
+      "name": "Respond 401 ACK Unauthorized",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [540, 760]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json._valid }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "wf6-ack-valid-if",
+      "name": "Is ACK Payload Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [740, 560]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json.body) }}",
+        "options": {
+          "responseCode": 400
+        }
+      },
+      "id": "wf6-ack-400",
+      "name": "Respond 400 ACK Validation Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [740, 760]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH upd AS (\n  UPDATE phase2_whatsapp_dispatch\n  SET delivery_status = $2,\n      delivered_at = CASE WHEN $2 IN ('delivered','read') THEN COALESCE(delivered_at, NOW()) ELSE delivered_at END,\n      sent_at = CASE WHEN $2 = 'sent' THEN COALESCE(sent_at, NOW()) ELSE sent_at END,\n      updated_at = NOW()\n  WHERE gateway_message_id = $1\n  RETURNING id, gateway_message_id, delivery_status, delivered_at\n)\nSELECT\n  (upd.id IS NOT NULL) AS matched,\n  upd.id AS dispatch_id,\n  COALESCE(upd.gateway_message_id, $1) AS gateway_message_id,\n  upd.delivery_status,\n  upd.delivered_at\nFROM (SELECT 1) AS driver\nLEFT JOIN upd ON TRUE;",
+        "options": {
+          "queryReplacement": "={{ [$json.gateway_message_id, $json.ack_status] }}"
+        }
+      },
+      "id": "wf6-ack-update",
+      "name": "Update Delivery ACK Status",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [940, 560],
+      "credentials": {
+        "postgres": {
+          "id": "POSTGRES_PHASE2_CREDENTIAL",
+          "name": "Intellekt Testing Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.matched }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "wf6-ack-matched-if",
+      "name": "Matching Dispatch Updated?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [1140, 560]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'ack_recorded', dispatch_id: $json.dispatch_id, gateway_message_id: $json.gateway_message_id, delivery_status: $json.delivery_status }) }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "wf6-ack-200",
+      "name": "Respond 200 ACK Recorded",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1340, 480]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'not_found', error: 'No matching dispatch record updated for gateway_message_id' }) }}",
+        "options": {
+          "responseCode": 404
+        }
+      },
+      "id": "wf6-ack-404",
+      "name": "Respond 404 Dispatch Not Found",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1340, 660]
+    }
+  ],
+  "connections": {
+    "Execute Workflow Trigger": {
+      "main": [[{ "node": "Validate Incoming Scorecard Items", "type": "main", "index": 0 }]]
+    },
+    "Validate Incoming Scorecard Items": {
+      "main": [[{ "node": "Has Valid Scorecard Items?", "type": "main", "index": 0 }]]
+    },
+    "Has Valid Scorecard Items?": {
+      "main": [
+        [{ "node": "Expand Valid Student Inputs", "type": "main", "index": 0 }],
+        [{ "node": "Summarize WF6 Outcomes", "type": "main", "index": 0 }]
+      ]
+    },
+    "Expand Valid Student Inputs": {
+      "main": [[{ "node": "Fetch Parent & Student Phones", "type": "main", "index": 0 }]]
+    },
+    "Fetch Parent & Student Phones": {
+      "main": [[{ "node": "Prepare Parent & Student Envelopes", "type": "main", "index": 0 }]]
+    },
+    "Prepare Parent & Student Envelopes": {
+      "main": [[{ "node": "Any Eligible Recipients to Reserve?", "type": "main", "index": 0 }]]
+    },
+    "Any Eligible Recipients to Reserve?": {
+      "main": [
+        [{ "node": "Expand Recipients for Reservation", "type": "main", "index": 0 }],
+        [{ "node": "Summarize WF6 Outcomes", "type": "main", "index": 0 }]
+      ]
+    },
+    "Expand Recipients for Reservation": {
+      "main": [[{ "node": "Reserve Idempotent PDF Dispatch", "type": "main", "index": 0 }]]
+    },
+    "Reserve Idempotent PDF Dispatch": {
+      "main": [[{ "node": "Filter Newly Reserved Dispatches & Reattach Binary", "type": "main", "index": 0 }]]
+    },
+    "Filter Newly Reserved Dispatches & Reattach Binary": {
+      "main": [[{ "node": "Live Send Enabled (Not Dry Run)?", "type": "main", "index": 0 }]]
+    },
+    "Live Send Enabled (Not Dry Run)?": {
+      "main": [
+        [{ "node": "Expand Live Sends with PDF Binary", "type": "main", "index": 0 }],
+        [{ "node": "Summarize WF6 Outcomes", "type": "main", "index": 0 }]
+      ]
+    },
+    "Expand Live Sends with PDF Binary": {
+      "main": [[{ "node": "WhatsApp Adapter Send PDF", "type": "main", "index": 0 }]]
+    },
+    "WhatsApp Adapter Send PDF": {
+      "main": [[{ "node": "Pair Delivery Result with Dispatch ID", "type": "main", "index": 0 }]]
+    },
+    "Pair Delivery Result with Dispatch ID": {
+      "main": [[{ "node": "Record PDF Delivery Result", "type": "main", "index": 0 }]]
+    },
+    "Record PDF Delivery Result": {
+      "main": [[{ "node": "Summarize WF6 Outcomes", "type": "main", "index": 0 }]]
+    },
+    "Webhook WhatsApp ACK Status": {
+      "main": [[{ "node": "Verify & Validate ACK Payload", "type": "main", "index": 0 }]]
+    },
+    "Verify & Validate ACK Payload": {
+      "main": [[{ "node": "Is ACK Authorized?", "type": "main", "index": 0 }]]
+    },
+    "Is ACK Authorized?": {
+      "main": [
+        [{ "node": "Is ACK Payload Valid?", "type": "main", "index": 0 }],
+        [{ "node": "Respond 401 ACK Unauthorized", "type": "main", "index": 0 }]
+      ]
+    },
+    "Is ACK Payload Valid?": {
+      "main": [
+        [{ "node": "Update Delivery ACK Status", "type": "main", "index": 0 }],
+        [{ "node": "Respond 400 ACK Validation Error", "type": "main", "index": 0 }]
+      ]
+    },
+    "Update Delivery ACK Status": {
+      "main": [[{ "node": "Matching Dispatch Updated?", "type": "main", "index": 0 }]]
+    },
+    "Matching Dispatch Updated?": {
+      "main": [
+        [{ "node": "Respond 200 ACK Recorded", "type": "main", "index": 0 }],
+        [{ "node": "Respond 404 Dispatch Not Found", "type": "main", "index": 0 }]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "errorWorkflow": "WF8_ERROR_HANDLING_MONITORING"
+  }
+}

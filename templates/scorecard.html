@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Intellekt Academy — Student Scorecard</title>
+  <style>
+    @page {
+      size: A4;
+      margin: 14mm 16mm;
+    }
+    * { box-sizing: border-box; }
+    body {
+      font-family: "Segoe UI", Arial, Helvetica, sans-serif;
+      color: #1e293b;
+      margin: 0;
+      padding: 0;
+      font-size: 13px;
+      line-height: 1.45;
+      background: #ffffff;
+    }
+    .card {
+      border: 1px solid #cbd5e1;
+      border-radius: 10px;
+      overflow: hidden;
+    }
+    .header {
+      background: #0f172a;
+      color: #ffffff;
+      padding: 18px 22px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      border-bottom: 4px solid #2563eb;
+    }
+    .brand-block {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+    .logo-placeholder {
+      width: 56px;
+      height: 56px;
+      border: 2px dashed #93c5fd;
+      border-radius: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      font-size: 9px;
+      color: #bfdbfe;
+      padding: 4px;
+    }
+    .brand-title {
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: 0.4px;
+      margin: 0;
+    }
+    .brand-subtitle {
+      font-size: 11px;
+      color: #cbd5e1;
+      margin: 2px 0 0 0;
+    }
+    .doc-label {
+      text-align: right;
+    }
+    .doc-label .title {
+      font-size: 15px;
+      font-weight: 700;
+      text-transform: uppercase;
+      color: #93c5fd;
+    }
+    .doc-label .test-id {
+      font-size: 11px;
+      color: #e2e8f0;
+      margin-top: 3px;
+    }
+    .section {
+      padding: 16px 22px;
+      border-bottom: 1px solid #e2e8f0;
+    }
+    .section:last-child {
+      border-bottom: none;
+    }
+    .section-title {
+      font-size: 12px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.6px;
+      color: #475569;
+      margin: 0 0 10px 0;
+    }
+    .meta-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 10px 16px;
+    }
+    .meta-item .label {
+      font-size: 10px;
+      text-transform: uppercase;
+      color: #64748b;
+    }
+    .meta-item .value {
+      font-size: 13px;
+      font-weight: 600;
+      color: #0f172a;
+    }
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 12px;
+    }
+    .kpi-box {
+      background: #f8fafc;
+      border: 1px solid #e2e8f0;
+      border-radius: 8px;
+      padding: 12px;
+      text-align: center;
+    }
+    .kpi-box .kpi-label {
+      font-size: 10px;
+      text-transform: uppercase;
+      color: #64748b;
+      margin-bottom: 4px;
+    }
+    .kpi-box .kpi-value {
+      font-size: 20px;
+      font-weight: 700;
+      color: #0f172a;
+    }
+    .status-badge {
+      display: inline-block;
+      padding: 5px 12px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+    }
+    .status-good {
+      background: #dcfce7;
+      color: #166534;
+    }
+    .status-remedial {
+      background: #fef3c7;
+      color: #92400e;
+    }
+    table.trend-table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-top: 6px;
+    }
+    table.trend-table th,
+    table.trend-table td {
+      border: 1px solid #e2e8f0;
+      padding: 7px 10px;
+      text-align: left;
+      font-size: 12px;
+    }
+    table.trend-table th {
+      background: #f1f5f9;
+      color: #334155;
+      font-weight: 600;
+    }
+    .footer {
+      background: #f8fafc;
+      padding: 12px 22px;
+      font-size: 11px;
+      color: #64748b;
+      display: flex;
+      justify-content: space-between;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="header">
+      <div class="brand-block">
+        <!-- Replace placeholder box with official logo <img> once provided -->
+        <div class="logo-placeholder">{{LOGO_SLOT}}</div>
+        <div>
+          <h1 class="brand-title">INTELLEKT ACADEMY</h1>
+          <p class="brand-subtitle">Weekly Sunday Examination Scorecard (Placeholder Branding)</p>
+        </div>
+      </div>
+      <div class="doc-label">
+        <div class="title">Performance Report</div>
+        <div class="test-id">Test ID: {{TEST_ID}}</div>
+      </div>
+    </div>
+
+    <div class="section">
+      <div class="section-title">Student &amp; Examination Details</div>
+      <div class="meta-grid">
+        <div class="meta-item"><div class="label">Student Name</div><div class="value">{{STUDENT_NAME}}</div></div>
+        <div class="meta-item"><div class="label">IA Number</div><div class="value">{{IA_NUMBER}}</div></div>
+        <div class="meta-item"><div class="label">Class &amp; Board</div><div class="value">Class {{CLASS_NAME}} — {{BOARD}}</div></div>
+        <div class="meta-item"><div class="label">Subject</div><div class="value">{{SUBJECT_NAME}}</div></div>
+        <div class="meta-item"><div class="label">Examination Date</div><div class="value">{{EXAM_DATE}}</div></div>
+        <div class="meta-item"><div class="label">Topic Covered</div><div class="value">{{SUBJECT_TOPIC}}</div></div>
+      </div>
+    </div>
+
+    <div class="section">
+      <div class="section-title">Score Summary</div>
+      <div class="kpi-grid">
+        <div class="kpi-box">
+          <div class="kpi-label">Marks Obtained</div>
+          <div class="kpi-value">{{MARKS_OBTAINED}} / {{MAX_MARKS}}</div>
+        </div>
+        <div class="kpi-box">
+          <div class="kpi-label">Percentage</div>
+          <div class="kpi-value">{{PERCENTAGE}}%</div>
+        </div>
+        <div class="kpi-box">
+          <div class="kpi-label">Batch Rank</div>
+          <div class="kpi-value">#{{BATCH_RANK}}</div>
+        </div>
+        <div class="kpi-box">
+          <div class="kpi-label">Batch Average</div>
+          <div class="kpi-value">{{BATCH_AVERAGE}}%</div>
+        </div>
+      </div>
+      <div style="margin-top: 12px;">
+        <strong>Academic Performance Status: </strong>
+        <span class="status-badge {{STATUS_CLASS}}">{{PERFORMANCE_STATUS}}</span>
+      </div>
+    </div>
+
+    <div class="section">
+      <div class="section-title">Performance Trend (Previous 3 Examinations)</div>
+      {{TREND_TABLE_HTML}}
+    </div>
+
+    <div class="footer">
+      <span>Generated by Intellekt Academy Academic Automation (Phase 2)</span>
+      <span>Note: Official branding pending academy logo asset</span>
+    </div>
+  </div>
+</body>
+</html>

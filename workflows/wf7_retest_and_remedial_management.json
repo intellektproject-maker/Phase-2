@@ -1,0 +1,336 @@
+{
+  "name": "Phase 2 - WF7 Re-test and Remedial Management",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## WF7: Re-test & Remedial Management\n- Handles RETEST_REQUIRED (absent) and REMEDIAL_CLASS (< 50%)\n- Never fabricates re-test dates or remedial schedules\n- Looks up subject faculty (read-only) from faculty + subjects\n- Records idempotent actions in phase2_remedial_actions & dry-run WhatsApp dispatch",
+        "height": 220,
+        "width": 460
+      },
+      "id": "wf7-note",
+      "name": "Workflow Documentation",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [140, 20]
+    },
+    {
+      "parameters": {},
+      "id": "wf7-trigger",
+      "name": "Execute Workflow Trigger",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [140, 320]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH ep AS (\n  SELECT config_value, TRUE AS ep_found\n  FROM phase2_config WHERE config_key = 'exam_policy' LIMIT 1\n)\nSELECT\n  COALESCE(ep.ep_found, FALSE) AS policy_configured,\n  ep.config_value AS raw_exam_policy\nFROM (SELECT 1) AS driver\nLEFT JOIN ep ON TRUE;",
+        "options": {}
+      },
+      "id": "wf7-load-policy",
+      "name": "Fetch Authoritative Exam Policy",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [320, 320],
+      "executeOnce": true,
+      "credentials": {
+        "postgres": {
+          "id": "POSTGRES_PHASE2_CREDENTIAL",
+          "name": "Intellekt Testing Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const triggerItems = $('Execute Workflow Trigger').all();\nconst policyRow = $input.first()?.json || {};\n\nconst policyConfigured = Boolean(policyRow.policy_configured);\nlet thresholdPct = 50;\nlet policyError = null;\nlet policyFallbackUsed = false;\n\nif (!policyConfigured) {\n  // Approved fallback only when phase2_config.exam_policy row is genuinely absent\n  thresholdPct = 50;\n  policyFallbackUsed = true;\n} else {\n  let rawPolicy = policyRow.raw_exam_policy;\n  if (typeof rawPolicy === 'string') {\n    try {\n      rawPolicy = JSON.parse(rawPolicy);\n    } catch (_) {\n      rawPolicy = null;\n    }\n  }\n  if (!rawPolicy || typeof rawPolicy !== 'object' || Array.isArray(rawPolicy)) {\n    policyError = 'Invalid phase2_config.exam_policy: expected JSON object';\n  } else {\n    const rawThresh = rawPolicy.remedial_threshold_pct;\n    const isPresentScalar = (typeof rawThresh === 'number' || (typeof rawThresh === 'string' && rawThresh.trim() !== ''));\n    const numThresh = isPresentScalar ? Number(rawThresh) : NaN;\n    if (!Number.isFinite(numThresh) || numThresh <= 0 || numThresh > 100) {\n      policyError = `Invalid phase2_config.exam_policy.remedial_threshold_pct (${String(rawThresh)}); must be a finite number in (0, 100]`;\n    } else {\n      thresholdPct = numThresh;\n    }\n  }\n}\n\nconst envDryRun = String($env.WHATSAPP_DRY_RUN ?? 'true').trim().toLowerCase() !== 'false';\nconst rawProvider = String($env.WHATSAPP_PROVIDER ?? '').trim().toLowerCase();\nconst provider = envDryRun ? (rawProvider || 'dry_run') : rawProvider;\nconst wahaBaseUrl = String($env.WAHA_BASE_URL || '').trim().replace(/\\/+$/, '');\nconst liveAllowed = !envDryRun && provider === 'waha' && Boolean(wahaBaseUrl);\nconst dryRun = !liveAllowed;\nconst configBlocked = !envDryRun && provider !== 'dry_run' && !liveAllowed;\nconst gatewayProvider = envDryRun ? 'dry_run' : (provider || 'dry_run');\n\nlet blockReason = null;\nif (configBlocked) {\n  if (!provider) blockReason = 'Missing WHATSAPP_PROVIDER (expected waha)';\n  else if (provider !== 'waha') blockReason = `Unsupported WHATSAPP_PROVIDER: ${provider}`;\n  else if (!wahaBaseUrl) blockReason = 'Missing WAHA_BASE_URL for live waha dispatch';\n}\n\nconst validFlags = new Set(['RETEST_REQUIRED', 'REMEDIAL_CLASS', 'NONE']);\nconst eligibleItems = [];\nconst nonEligibleOutcomes = [];\n\nif (policyError) {\n  for (let idx = 0; idx < triggerItems.length; idx++) {\n    const r = triggerItems[idx]?.json || {};\n    nonEligibleOutcomes.push({\n      ia_number: String(r.ia_number ?? '').trim().toUpperCase() || null,\n      test_id: String(r.test_id ?? '').trim() || null,\n      action_type: r.remedial_flag ? String(r.remedial_flag).trim() : null,\n      action_id: null,\n      outcome: 'POLICY_CONFIGURATION_ERROR',\n      sent: false,\n      parent_notified: false,\n      faculty_notified: false,\n      error: policyError\n    });\n  }\n  if (nonEligibleOutcomes.length === 0) {\n    nonEligibleOutcomes.push({\n      ia_number: null,\n      test_id: null,\n      action_type: null,\n      action_id: null,\n      outcome: 'POLICY_CONFIGURATION_ERROR',\n      sent: false,\n      parent_notified: false,\n      faculty_notified: false,\n      error: policyError\n    });\n  }\n  return [{\n    json: {\n      eligible_items: [],\n      non_eligible_outcomes: nonEligibleOutcomes,\n      has_eligible: false,\n      policy_threshold: null,\n      policy_configured: true,\n      policy_fallback_used: false,\n      policy_error: policyError,\n      env_dry_run: envDryRun,\n      provider,\n      waha_base_url: wahaBaseUrl,\n      live_allowed: liveAllowed,\n      dry_run: dryRun,\n      config_blocked: configBlocked,\n      block_reason: blockReason,\n      gateway_provider: gatewayProvider,\n      total_received: triggerItems.length\n    }\n  }];\n}\n\nfor (let idx = 0; idx < triggerItems.length; idx++) {\n  const r = triggerItems[idx]?.json || {};\n  const ia = String(r.ia_number ?? '').trim().toUpperCase();\n  const testId = String(r.test_id ?? '').trim();\n  const subjectName = String(r.subject_name ?? '').trim();\n  const rawFlag = r.remedial_flag === null || r.remedial_flag === undefined ? '' : String(r.remedial_flag).trim();\n\n  const failValidation = (msg) => {\n    nonEligibleOutcomes.push({\n      ia_number: ia || null,\n      test_id: testId || null,\n      action_type: rawFlag || null,\n      action_id: null,\n      outcome: 'VALIDATION_ERROR',\n      sent: false,\n      parent_notified: false,\n      faculty_notified: false,\n      error: msg\n    });\n  };\n\n  if (!ia || !testId) {\n    failValidation('Missing required ia_number or test_id for remedial/retest evaluation');\n    continue;\n  }\n  if (!rawFlag || !validFlags.has(rawFlag)) {\n    failValidation(`Invalid or missing remedial_flag '${rawFlag}'; expected RETEST_REQUIRED, REMEDIAL_CLASS, or NONE`);\n    continue;\n  }\n\n  const rawId = r.exam_result_id !== undefined && r.exam_result_id !== null && r.exam_result_id !== '' ? r.exam_result_id : r.id;\n  let examResultId = null;\n  if (rawId !== undefined && rawId !== null && rawId !== '') {\n    const nId = Number(rawId);\n    if (!Number.isInteger(nId) || nId <= 0) {\n      failValidation(`Invalid exam_result_id (${rawId}) for ${ia}`);\n      continue;\n    }\n    examResultId = nId;\n  }\n\n  // Require explicit boolean attendance status (never infer absence from missing marks)\n  const isStrictTrue = r.is_absent === true || (typeof r.is_absent === 'string' && r.is_absent.trim().toLowerCase() === 'true');\n  const isStrictFalse = r.is_absent === false || (typeof r.is_absent === 'string' && r.is_absent.trim().toLowerCase() === 'false');\n  if (!isStrictTrue && !isStrictFalse) {\n    failValidation(`Unknown attendance status (is_absent must be boolean true or false) for ${ia}`);\n    continue;\n  }\n  const isAbsent = isStrictTrue;\n\n  const rawMarks = r.marks_obtained;\n  const rawMarksStr = typeof rawMarks === 'string' ? rawMarks.trim() : '';\n  const marksIsA = rawMarksStr.toUpperCase() === 'A';\n  const hasNumericMarks = (typeof rawMarks === 'number' && Number.isFinite(rawMarks)) || (rawMarksStr !== '' && !marksIsA && Number.isFinite(Number(rawMarksStr)));\n  const numericMarks = hasNumericMarks ? Number(rawMarks) : null;\n\n  const rawPct = r.percentage;\n  const hasNumericPct = (typeof rawPct === 'number' && Number.isFinite(rawPct)) || (typeof rawPct === 'string' && rawPct.trim() !== '' && Number.isFinite(Number(rawPct)));\n  const numericPct = hasNumericPct ? Number(rawPct) : null;\n\n  if (isAbsent) {\n    if (hasNumericMarks || numericPct !== null) {\n      failValidation(`Contradictory absent record for ${ia}: absent student cannot have numeric marks or percentage`);\n      continue;\n    }\n    if (rawMarks !== null && rawMarks !== undefined && rawMarksStr !== '' && !marksIsA) {\n      failValidation(`Invalid marks_obtained (${rawMarks}) for absent student ${ia}`);\n      continue;\n    }\n    if (rawFlag !== 'RETEST_REQUIRED') {\n      failValidation(`Contradictory remedial_flag '${rawFlag}' for absent student ${ia}; expected RETEST_REQUIRED`);\n      continue;\n    }\n  } else {\n    if (marksIsA) {\n      failValidation(`Contradictory present record for ${ia}: is_absent=false with marks_obtained='A'`);\n      continue;\n    }\n    if (!hasNumericMarks) {\n      failValidation(`Missing or invalid marks_obtained for present student ${ia}`);\n      continue;\n    }\n    if (numericMarks < 0) {\n      failValidation(`Negative marks_obtained (${numericMarks}) for ${ia}`);\n      continue;\n    }\n    if (r.max_marks !== undefined && r.max_marks !== null && r.max_marks !== '') {\n      const maxM = Number(r.max_marks);\n      if (!Number.isFinite(maxM) || maxM <= 0 || numericMarks > maxM) {\n        failValidation(`marks_obtained (${numericMarks}) invalid against max_marks (${r.max_marks}) for ${ia}`);\n        continue;\n      }\n    }\n    if (numericPct === null || numericPct < 0 || numericPct > 100) {\n      failValidation(`Missing or invalid numeric percentage for present student ${ia}`);\n      continue;\n    }\n    if (r.max_marks !== undefined && r.max_marks !== null && r.max_marks !== '') {\n      const expectedPct = Number(((numericMarks / Number(r.max_marks)) * 100).toFixed(2));\n      if (Math.abs(expectedPct - numericPct) > 0.02) {\n        failValidation(`Contradictory percentage (${numericPct}%) vs marks (${numericMarks}/${r.max_marks} = ${expectedPct}%) for ${ia}`);\n        continue;\n      }\n    }\n    if (rawFlag === 'RETEST_REQUIRED') {\n      failValidation(`Contradictory remedial_flag RETEST_REQUIRED for present student ${ia}`);\n      continue;\n    }\n    if (rawFlag === 'REMEDIAL_CLASS' && numericPct >= thresholdPct) {\n      failValidation(`Contradictory remedial_flag REMEDIAL_CLASS for ${ia}: percentage ${numericPct}% >= threshold ${thresholdPct}%`);\n      continue;\n    }\n    if (rawFlag === 'NONE') {\n      if (numericPct < thresholdPct) {\n        failValidation(`Contradictory remedial_flag NONE for ${ia}: percentage ${numericPct}% < threshold ${thresholdPct}%`);\n        continue;\n      }\n      nonEligibleOutcomes.push({\n        ia_number: ia,\n        test_id: testId,\n        action_type: 'NONE',\n        action_id: null,\n        outcome: 'SKIPPED_NONE',\n        sent: false,\n        parent_notified: false,\n        faculty_notified: false\n      });\n      continue;\n    }\n  }\n\n  eligibleItems.push({\n    ...r,\n    exam_result_id: examResultId,\n    test_id: testId,\n    ia_number: ia,\n    subject_name: subjectName,\n    remedial_flag: rawFlag,\n    is_absent: isAbsent,\n    marks_obtained: isAbsent ? null : numericMarks,\n    percentage: isAbsent ? null : numericPct,\n    _input_index: idx\n  });\n}\n\nreturn [{\n  json: {\n    eligible_items: eligibleItems,\n    non_eligible_outcomes: nonEligibleOutcomes,\n    has_eligible: eligibleItems.length > 0,\n    policy_threshold: thresholdPct,\n    policy_configured: policyConfigured,\n    policy_fallback_used: policyFallbackUsed,\n    policy_error: null,\n    env_dry_run: envDryRun,\n    provider,\n    waha_base_url: wahaBaseUrl,\n    live_allowed: liveAllowed,\n    dry_run: dryRun,\n    config_blocked: configBlocked,\n    block_reason: blockReason,\n    gateway_provider: gatewayProvider,\n    total_received: triggerItems.length\n  }\n}];"
+      },
+      "id": "wf7-validate-inputs",
+      "name": "Validate Student Eligibility & Safety Config",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [540, 320]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.has_eligible }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "wf7-flag-if",
+      "name": "Has Eligible Remedial/Retest Records?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [760, 320]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const state = $('Validate Student Eligibility & Safety Config').first().json;\nreturn (state.eligible_items || []).map((r) => ({ json: { ...r, policy_threshold: state.policy_threshold } }));"
+      },
+      "id": "wf7-expand-eligible",
+      "name": "Expand Eligible Action Items",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [980, 240]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH er AS (\n  SELECT er0.id, er0.test_id, er0.ia_number, er0.student_name, er0.subject_name, er0.is_absent, er0.percentage\n  FROM phase2_exam_results er0\n  WHERE ($1::bigint IS NOT NULL AND er0.id = $1::bigint)\n     OR ($1::bigint IS NULL AND TRIM(er0.test_id) = TRIM($2) AND UPPER(TRIM(er0.ia_number)) = UPPER(TRIM($3)))\n  LIMIT 2\n), er_checked AS (\n  SELECT\n    COUNT(*) AS match_count,\n    MAX(id) AS exam_result_id,\n    MAX(test_id) AS db_test_id,\n    MAX(ia_number) AS db_ia_number,\n    MAX(student_name) AS student_name,\n    MAX(subject_name) AS db_subject_name,\n    BOOL_OR(is_absent) AS db_is_absent,\n    MAX(percentage) AS db_percentage\n  FROM er\n), er_valid AS (\n  SELECT\n    ec.*,\n    CASE\n      WHEN ec.match_count = 0 THEN 'EXAM_RESULT_NOT_FOUND'\n      WHEN ec.match_count > 1 THEN 'AMBIGUOUS_EXAM_RESULT'\n      WHEN TRIM(ec.db_test_id) <> TRIM($2) OR UPPER(TRIM(ec.db_ia_number)) <> UPPER(TRIM($3)) THEN 'EXAM_IDENTITY_MISMATCH'\n      WHEN ec.db_is_absent IS DISTINCT FROM $7::boolean THEN 'EXAM_ABSENCE_MISMATCH'\n      WHEN $7::boolean = TRUE AND (ec.db_percentage IS NOT NULL OR $4 <> 'RETEST_REQUIRED') THEN 'EXAM_ABSENT_STATE_INCONSISTENT'\n      WHEN $7::boolean = FALSE AND (ec.db_percentage IS NULL OR $8::numeric IS NULL OR ABS(ec.db_percentage - $8::numeric) > 0.01) THEN 'EXAM_PERCENTAGE_MISMATCH'\n      WHEN $4 = 'REMEDIAL_CLASS' AND ($7::boolean = TRUE OR ec.db_percentage >= $9::numeric) THEN 'EXAM_THRESHOLD_MISMATCH'\n      ELSE NULL\n    END AS consistency_error\n  FROM er_checked ec\n), fac AS (\n  SELECT f.faculty_id, f.name AS faculty_name, f.phone AS faculty_phone\n  FROM er_valid ev\n  JOIN subjects s ON LOWER(TRIM(s.subject_name)) = LOWER(TRIM(COALESCE(NULLIF($5, ''), ev.db_subject_name, '')))\n  JOIN faculty f ON f.subject_id = s.subject_id\n  WHERE ev.consistency_error IS NULL\n  ORDER BY f.faculty_id ASC\n  LIMIT 1\n), sc AS (\n  SELECT sc0.parent_phone, sc0.student_phone, TRUE AS contact_found\n  FROM phase2_student_contacts sc0\n  WHERE UPPER(TRIM(sc0.ia_number)) = UPPER(TRIM($3))\n  LIMIT 1\n), ins AS (\n  INSERT INTO phase2_remedial_actions (\n    exam_result_id, ia_number, action_type, subject_name, assigned_faculty_id, status\n  )\n  SELECT\n    ev.exam_result_id,\n    UPPER(TRIM($3)),\n    $4,\n    COALESCE(NULLIF($5, ''), ev.db_subject_name),\n    fac.faculty_id,\n    'Pending'\n  FROM er_valid ev\n  LEFT JOIN fac ON TRUE\n  WHERE ev.consistency_error IS NULL\n    AND COALESCE(NULLIF($5, ''), ev.db_subject_name) IS NOT NULL\n  ON CONFLICT (exam_result_id, action_type) DO NOTHING\n  RETURNING id, exam_result_id, ia_number, action_type, subject_name, assigned_faculty_id, faculty_notified, parent_notified, scheduled_date, scheduled_slot, status\n), existing AS (\n  SELECT ra.id, ra.exam_result_id, ra.ia_number, ra.action_type, ra.subject_name, ra.assigned_faculty_id, ra.faculty_notified, ra.parent_notified, ra.scheduled_date, ra.scheduled_slot, ra.status\n  FROM er_valid ev\n  JOIN phase2_remedial_actions ra\n    ON ra.exam_result_id = ev.exam_result_id AND ra.action_type = $4\n  WHERE ev.consistency_error IS NULL\n  LIMIT 1\n)\nSELECT\n  (ev.consistency_error IS NULL) AS exam_result_resolved,\n  ev.consistency_error,\n  ev.match_count AS exam_match_count,\n  ev.exam_result_id,\n  ev.db_test_id,\n  ev.db_ia_number,\n  ev.student_name,\n  ev.db_is_absent,\n  ev.db_percentage,\n  $2::varchar AS test_id,\n  UPPER(TRIM($3)) AS ia_number,\n  $4::varchar AS action_type,\n  COALESCE(ins.subject_name, existing.subject_name, NULLIF($5, ''), ev.db_subject_name) AS subject_name,\n  (ins.id IS NOT NULL) AS created_new,\n  COALESCE(ins.id, existing.id) AS action_id,\n  COALESCE(ins.assigned_faculty_id, existing.assigned_faculty_id, fac.faculty_id) AS assigned_faculty_id,\n  COALESCE(ins.faculty_notified, existing.faculty_notified, FALSE) AS faculty_notified,\n  COALESCE(ins.parent_notified, existing.parent_notified, FALSE) AS parent_notified,\n  COALESCE(ins.scheduled_date, existing.scheduled_date) AS scheduled_date,\n  COALESCE(ins.scheduled_slot, existing.scheduled_slot) AS scheduled_slot,\n  COALESCE(ins.status, existing.status) AS action_status,\n  fac.faculty_name,\n  fac.faculty_phone,\n  COALESCE(sc.contact_found, FALSE) AS contact_found,\n  sc.parent_phone,\n  $6::integer AS input_index\nFROM (SELECT 1) AS driver\nLEFT JOIN er_valid ev ON TRUE\nLEFT JOIN fac ON TRUE\nLEFT JOIN sc ON TRUE\nLEFT JOIN ins ON TRUE\nLEFT JOIN existing ON ins.id IS NULL;",
+        "options": {
+          "queryReplacement": "={{ [$json.exam_result_id, $json.test_id, $json.ia_number, $json.remedial_flag, $json.subject_name || null, $json._input_index, $json.is_absent, $json.percentage, $json.policy_threshold] }}"
+        }
+      },
+      "id": "wf7-insert-action",
+      "name": "Create Idempotent Remedial/Retest Record",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1200, 240],
+      "credentials": {
+        "postgres": {
+          "id": "POSTGRES_PHASE2_CREDENTIAL",
+          "name": "Intellekt Testing Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const env = $('Validate Student Eligibility & Safety Config').first().json;\nconst eligibleInputs = $('Expand Eligible Action Items').all().map((i) => i.json || {});\nconst dbRows = $input.all().map((i) => i.json || {});\n\nconst byIdx = new Map(eligibleInputs.map((e) => [e._input_index, e]));\nconst byKey = new Map(eligibleInputs.map((e) => [`${e.test_id}::${e.ia_number}`, e]));\n\nconst normPhone = (raw) => {\n  const rawStr = String(raw ?? '').trim();\n  if (!rawStr) return { empty: true, valid: false, e164: null, masked: '[NO_PHONE]' };\n  let d = rawStr.replace(/[^\\d+]/g, '');\n  if (d.startsWith('+')) {\n    d = d.slice(1).replace(/\\D/g, '');\n  } else {\n    d = d.replace(/\\D/g, '');\n    if (d.startsWith('0') && d.length === 11) d = '91' + d.slice(1);\n    else if (d.length === 10) d = '91' + d;\n  }\n  const masked = d.length > 4 ? '******' + d.slice(-4) : (d ? '****' : '[INVALID_PHONE]');\n  if (d.length < 10 || d.length > 15) {\n    return { empty: false, valid: false, e164: null, masked };\n  }\n  return { empty: false, valid: true, e164: '+' + d, masked };\n};\n\nconst evaluated = [];\nconst reserveItems = [];\n\nfor (let i = 0; i < dbRows.length; i++) {\n  const row = dbRows[i] || {};\n  const src = (Number.isInteger(row.input_index) && byIdx.get(row.input_index))\n    || (row.test_id && row.ia_number && byKey.get(`${row.test_id}::${row.ia_number}`))\n    || eligibleInputs[i]\n    || {};\n  const ia = row.ia_number || src.ia_number;\n  const testId = row.test_id || src.test_id;\n  const actionType = row.action_type || src.remedial_flag;\n  const subjectName = row.subject_name || src.subject_name || null;\n  const studentName = row.student_name || src.student_name || ia;\n\n  if (row.consistency_error || row.exam_result_resolved !== true || !row.exam_result_id || !row.action_id || !subjectName) {\n    evaluated.push({\n      ia_number: ia,\n      test_id: testId,\n      action_type: actionType,\n      action_id: null,\n      created_new: false,\n      parent_notified: false,\n      faculty_notified: false,\n      outcome: 'VALIDATION_ERROR',\n      sent: false,\n      error: row.consistency_error\n        ? `Inconsistent or invalid persisted exam record (${row.consistency_error}) for (${testId}, ${ia})`\n        : `Matching exam result or subject not found for (${testId}, ${ia})`\n    });\n    continue;\n  }\n\n  const isRetest = actionType === 'RETEST_REQUIRED';\n  const role = isRetest ? 'parent' : 'faculty';\n  const messageType = isRetest ? 'retest_notice' : 'remedial_faculty_alert';\n  // Separate dry_run audit key from canonical live idempotency key so prior dry-run never blocks a future authorized live dispatch\n  const baseIdempotencyKey = `wa:WF7:${testId}:${ia}:${role.toUpperCase()}:${messageType.toUpperCase()}`;\n  const idempotencyKey = env.dry_run ? `${baseIdempotencyKey}:DRY_RUN` : baseIdempotencyKey;\n\n  const rawPhone = isRetest ? row.parent_phone : row.faculty_phone;\n  const missingContact = isRetest\n    ? row.contact_found !== true\n    : !row.assigned_faculty_id;\n\n  if (missingContact) {\n    evaluated.push({\n      ia_number: ia,\n      test_id: testId,\n      action_type: actionType,\n      action_id: row.action_id,\n      created_new: Boolean(row.created_new),\n      assigned_faculty_id: row.assigned_faculty_id || null,\n      recipient_role: role,\n      recipient_masked: '[NO_PHONE]',\n      parent_notified: Boolean(row.parent_notified),\n      faculty_notified: Boolean(row.faculty_notified),\n      outcome: isRetest ? 'MISSING_CONTACTS' : 'MISSING_FACULTY_ASSIGNMENT',\n      sent: false,\n      error: isRetest\n        ? `No parent contact record in phase2_student_contacts for ${ia}`\n        : `No assigned faculty record found for subject ${subjectName}`\n    });\n    continue;\n  }\n\n  const phoneInfo = normPhone(rawPhone);\n  if (!phoneInfo.valid) {\n    evaluated.push({\n      ia_number: ia,\n      test_id: testId,\n      action_type: actionType,\n      action_id: row.action_id,\n      created_new: Boolean(row.created_new),\n      assigned_faculty_id: row.assigned_faculty_id || null,\n      recipient_role: role,\n      recipient_masked: phoneInfo.masked,\n      parent_notified: Boolean(row.parent_notified),\n      faculty_notified: Boolean(row.faculty_notified),\n      outcome: 'INVALID_OR_MISSING_PHONE',\n      sent: false,\n      error: `Invalid or missing ${role} phone for ${actionType} (${ia})`\n    });\n    continue;\n  }\n\n  if (env.config_blocked) {\n    evaluated.push({\n      ia_number: ia,\n      test_id: testId,\n      action_type: actionType,\n      action_id: row.action_id,\n      created_new: Boolean(row.created_new),\n      assigned_faculty_id: row.assigned_faculty_id || null,\n      recipient_role: role,\n      recipient_masked: phoneInfo.masked,\n      idempotency_key: idempotencyKey,\n      parent_notified: Boolean(row.parent_notified),\n      faculty_notified: Boolean(row.faculty_notified),\n      outcome: 'LIVE_SEND_BLOCKED',\n      delivery_status: 'blocked',\n      sent: false,\n      error: env.block_reason\n    });\n    continue;\n  }\n\n  const messageText = isRetest\n    ? `Dear Parent,\\n\\nStudent ${studentName} (${ia}) was absent for the ${subjectName} examination (${testId}). A re-test is required. The academy will share the scheduled date and slot once confirmed.\\n\\nRegards,\\nIntellekt Academy.`\n    : `Dear ${row.faculty_name || 'Faculty'},\\n\\nStudent ${studentName} (${ia}) scored below ${env.policy_threshold}% in ${subjectName} (${testId}) and requires a remedial class (${actionType}). Kindly review and plan remedial support.\\n\\nRegards,\\nIntellekt Academy.`;\n\n  evaluated.push({\n    ia_number: ia,\n    test_id: testId,\n    action_type: actionType,\n    action_id: row.action_id,\n    created_new: Boolean(row.created_new),\n    assigned_faculty_id: row.assigned_faculty_id || null,\n    subject_name: subjectName,\n    recipient_role: role,\n    recipient_masked: phoneInfo.masked,\n    message_type: messageType,\n    idempotency_key: idempotencyKey,\n    dry_run: env.dry_run,\n    parent_notified: Boolean(row.parent_notified),\n    faculty_notified: Boolean(row.faculty_notified),\n    outcome: 'ELIGIBLE'\n  });\n\n  reserveItems.push({\n    ia_number: ia,\n    test_id: testId,\n    action_id: row.action_id,\n    action_type: actionType,\n    subject_name: subjectName,\n    recipient_role: role,\n    recipient_e164: phoneInfo.e164,\n    recipient_masked: phoneInfo.masked,\n    message_type: messageType,\n    idempotency_key: idempotencyKey,\n    gateway_provider: env.gateway_provider,\n    dry_run: env.dry_run,\n    message_text: messageText\n  });\n}\n\nreturn [{\n  json: {\n    evaluated,\n    reserve_items: reserveItems,\n    has_reserve: reserveItems.length > 0,\n    dry_run: env.dry_run,\n    config_blocked: env.config_blocked\n  }\n}];"
+      },
+      "id": "wf7-prepare-notifications",
+      "name": "Prepare Parent & Faculty Notifications",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1420, 240]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.has_reserve }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "wf7-has-reserve-if",
+      "name": "Any Notifications to Reserve?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [1640, 240]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const state = $('Prepare Parent & Faculty Notifications').first().json;\nreturn (state.reserve_items || []).map((r) => ({ json: r }));"
+      },
+      "id": "wf7-expand-reserve",
+      "name": "Expand Notification Reservations",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1860, 160]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH res AS (\n  INSERT INTO phase2_whatsapp_dispatch (\n    idempotency_key, workflow_name, ia_number, recipient_role,\n    recipient_phone_masked, message_type, gateway_provider, delivery_status\n  )\n  VALUES ($1, 'WF7', $2, $3, $4, $5, $6, $7)\n  ON CONFLICT (idempotency_key) DO NOTHING\n  RETURNING id, delivery_status\n)\nSELECT\n  (res.id IS NOT NULL) AS reserved_new,\n  COALESCE(res.id, existing.id) AS dispatch_id,\n  COALESCE(res.delivery_status, existing.delivery_status) AS delivery_status,\n  $1::varchar AS idempotency_key,\n  $8::bigint AS action_id\nFROM (SELECT 1) AS driver\nLEFT JOIN res ON TRUE\nLEFT JOIN phase2_whatsapp_dispatch existing\n  ON res.id IS NULL AND existing.idempotency_key = $1;",
+        "options": {
+          "queryReplacement": "={{ [$json.idempotency_key, $json.ia_number, $json.recipient_role, $json.recipient_masked, $json.message_type, $json.gateway_provider, $json.dry_run ? 'dry_run' : 'pending', $json.action_id] }}"
+        }
+      },
+      "id": "wf7-log-notify",
+      "name": "Reserve Idempotent Remedial Alert",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2080, 160],
+      "credentials": {
+        "postgres": {
+          "id": "POSTGRES_PHASE2_CREDENTIAL",
+          "name": "Intellekt Testing Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const env = $('Validate Student Eligibility & Safety Config').first().json;\nconst expanded = $('Expand Notification Reservations').all().map((i) => i.json || {});\nconst resRows = $input.all().map((i) => i.json || {});\nconst byKey = new Map(expanded.map((e) => [e.idempotency_key, e]));\n\nconst liveSends = [];\nfor (const res of resRows) {\n  if (res.reserved_new === true && res.dispatch_id && !env.dry_run && env.live_allowed) {\n    const orig = byKey.get(res.idempotency_key);\n    if (!orig) {\n      throw new Error(`Unable to pair reservation for ${res.idempotency_key}`);\n    }\n    liveSends.push({\n      ...orig,\n      dispatch_id: res.dispatch_id,\n      reserved_new: true\n    });\n  }\n}\n\nreturn [{\n  json: {\n    reservations: resRows,\n    live_sends: liveSends,\n    has_live_sends: liveSends.length > 0,\n    dry_run: env.dry_run\n  }\n}];"
+      },
+      "id": "wf7-filter-reserved",
+      "name": "Filter Newly Reserved Notifications",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2300, 160]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.has_live_sends }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "wf7-live-if",
+      "name": "Live Send Enabled (Not Dry Run)?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [2520, 160]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const state = $('Filter Newly Reserved Notifications').first().json;\nreturn (state.live_sends || []).map((r, idx) => ({ json: { ...r, _live_index: idx } }));"
+      },
+      "id": "wf7-expand-live",
+      "name": "Expand Live Notifications",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2740, 80]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ String($env.WAHA_BASE_URL || '').replace(/\\/+$/, '') + '/api/sendText' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Api-Key",
+              "value": "={{ $env.WAHA_API_KEY }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ session: $env.WAHA_SESSION || 'default', chatId: $json.recipient_e164.replace('+','') + '@c.us', text: $json.message_text }) }}",
+        "options": {}
+      },
+      "id": "wf7-waha-send",
+      "name": "WhatsApp Adapter Send Remedial Alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2960, 80],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const sentInputs = $('Expand Live Notifications').all();\nconst wahaOut = $input.all();\n\nconst sanitizeErr = (raw) => String(raw || 'WAHA gateway request failed')\n  .replace(/postgres(?:ql)?:\\/\\/[^\\s'\"]+/gi, '[REDACTED_DB_URL]')\n  .replace(/(Bearer\\s+)[A-Za-z0-9\\-._~+/]+=*/gi, '$1[REDACTED_TOKEN]')\n  .replace(/([A-Za-z0-9_]*(?:password|secret|token|api_key|apikey)[A-Za-z0-9_]*\\s*[:=]\\s*)[^\\s,;]+/gi, '$1[REDACTED]')\n  .replace(/(\\+?\\d[\\d\\s-]{7,}\\d)/g, (m) => {\n    const d = m.replace(/\\D/g, '');\n    return d.length <= 4 ? '****' : '******' + d.slice(-4);\n  })\n  .slice(0, 500);\n\nconst paired = [];\nfor (let i = 0; i < wahaOut.length; i++) {\n  const out = wahaOut[i] || {};\n  const j = out.json || {};\n  const p = Array.isArray(out.pairedItem) ? out.pairedItem[0] : out.pairedItem;\n  const idx = p && Number.isInteger(p.item) && p.item >= 0 && p.item < sentInputs.length ? p.item : i;\n  const src = sentInputs[idx]?.json;\n  if (!src) {\n    throw new Error(`Unable to pair WAHA result index ${i} with WF7 live notification item`);\n  }\n  const hasErr = Boolean(j.error);\n  const gwMsgId = hasErr ? null : (String(j.id || j.message_id || (j.key && j.key.id) || '').trim() || null);\n  const sanitizedError = hasErr\n    ? sanitizeErr(j.error.message || j.error)\n    : (!gwMsgId ? 'WAHA gateway did not return a message ID' : null);\n\n  paired.push({\n    json: {\n      dispatch_id: src.dispatch_id,\n      action_id: src.action_id,\n      ia_number: src.ia_number,\n      test_id: src.test_id,\n      action_type: src.action_type,\n      recipient_role: src.recipient_role,\n      gateway_message_id: sanitizedError ? null : gwMsgId,\n      sanitized_error: sanitizedError\n    }\n  });\n}\nreturn paired;"
+      },
+      "id": "wf7-pair-delivery",
+      "name": "Pair Remedial Delivery Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [3180, 80]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH wd AS (\n  UPDATE phase2_whatsapp_dispatch\n  SET delivery_status = CASE WHEN $3::text IS NULL THEN 'sent' ELSE 'failed' END,\n      gateway_message_id = CASE WHEN $3::text IS NULL THEN COALESCE($2, gateway_message_id) ELSE gateway_message_id END,\n      sent_at = CASE WHEN $3::text IS NULL THEN NOW() ELSE sent_at END,\n      retry_count = CASE WHEN $3::text IS NULL THEN retry_count ELSE retry_count + 1 END,\n      last_error = $3,\n      updated_at = NOW()\n  WHERE id = $1\n  RETURNING id AS dispatch_id, delivery_status, gateway_message_id, retry_count, sent_at, last_error\n), ra AS (\n  UPDATE phase2_remedial_actions\n  SET parent_notified = CASE WHEN $3::text IS NULL AND $5::varchar = 'parent' THEN TRUE ELSE parent_notified END,\n      faculty_notified = CASE WHEN $3::text IS NULL AND $5::varchar = 'faculty' THEN TRUE ELSE faculty_notified END,\n      updated_at = NOW()\n  WHERE id = $4::bigint\n  RETURNING id AS action_id, parent_notified, faculty_notified\n)\nSELECT\n  wd.dispatch_id,\n  wd.delivery_status,\n  wd.gateway_message_id,\n  wd.retry_count,\n  wd.sent_at,\n  wd.last_error,\n  ra.action_id,\n  ra.parent_notified,\n  ra.faculty_notified\nFROM wd\nLEFT JOIN ra ON TRUE;",
+        "options": {
+          "queryReplacement": "={{ [$json.dispatch_id, $json.gateway_message_id, $json.sanitized_error, $json.action_id, $json.recipient_role] }}"
+        }
+      },
+      "id": "wf7-record-delivery",
+      "name": "Record Remedial Delivery & Action Flags",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [3400, 80],
+      "continueOnFail": true,
+      "alwaysOutputData": true,
+      "credentials": {
+        "postgres": {
+          "id": "POSTGRES_PHASE2_CREDENTIAL",
+          "name": "Intellekt Testing Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const safeAll = (name) => {\n  try {\n    return $(name).all().map((i) => i.json || {});\n  } catch (_) {\n    return [];\n  }\n};\nconst redact = (raw) => String(raw || 'Database error recording WF7 delivery')\n  .replace(/postgres(?:ql)?:\\/\\/[^\\s'\"]+/gi, '[REDACTED_DB_URL]')\n  .replace(/(\\+?\\d[\\d\\s-]{7,}\\d)/g, (m) => {\n    const d = m.replace(/\\D/g, '');\n    return d.length <= 4 ? '****' : '******' + d.slice(-4);\n  })\n  .slice(0, 500);\n\nconst init = $('Validate Student Eligibility & Safety Config').first().json;\nconst outcomes = [...(init.non_eligible_outcomes || [])];\n\nconst prepList = safeAll('Prepare Parent & Faculty Notifications');\nconst evaluated = prepList.length > 0 ? (prepList[0].evaluated || []) : [];\nconst reservations = safeAll('Reserve Idempotent Remedial Alert');\nconst resByKey = new Map(reservations.map((r) => [r.idempotency_key, r]));\n\nconst pairedLive = safeAll('Pair Remedial Delivery Result');\nconst pairedByDispatch = new Map(pairedLive.map((p) => [p.dispatch_id, p]));\nconst dbDeliveryRows = safeAll('Record Remedial Delivery & Action Flags');\nconst dbByDispatch = new Map();\ndbDeliveryRows.forEach((row, idx) => {\n  const dId = row.dispatch_id || (pairedLive[idx] && pairedLive[idx].dispatch_id);\n  if (dId) dbByDispatch.set(dId, row);\n});\n\nfor (const ev of evaluated) {\n  if (ev.outcome !== 'ELIGIBLE') {\n    outcomes.push(ev);\n    continue;\n  }\n  const res = resByKey.get(ev.idempotency_key);\n  if (!res || res.reserved_new !== true) {\n    outcomes.push({\n      ia_number: ev.ia_number,\n      test_id: ev.test_id,\n      action_type: ev.action_type,\n      action_id: ev.action_id,\n      created_new: ev.created_new,\n      assigned_faculty_id: ev.assigned_faculty_id,\n      recipient_role: ev.recipient_role,\n      recipient_masked: ev.recipient_masked,\n      dispatch_id: res ? res.dispatch_id : null,\n      parent_notified: Boolean(ev.parent_notified),\n      faculty_notified: Boolean(ev.faculty_notified),\n      outcome: 'DUPLICATE_SKIPPED',\n      delivery_status: res ? res.delivery_status : 'duplicate',\n      sent: false\n    });\n    continue;\n  }\n  if (ev.dry_run) {\n    outcomes.push({\n      ia_number: ev.ia_number,\n      test_id: ev.test_id,\n      action_type: ev.action_type,\n      action_id: ev.action_id,\n      created_new: ev.created_new,\n      assigned_faculty_id: ev.assigned_faculty_id,\n      recipient_role: ev.recipient_role,\n      recipient_masked: ev.recipient_masked,\n      dispatch_id: res.dispatch_id,\n      parent_notified: Boolean(ev.parent_notified),\n      faculty_notified: Boolean(ev.faculty_notified),\n      outcome: 'DRY_RUN',\n      delivery_status: 'dry_run',\n      sent: false\n    });\n    continue;\n  }\n  const dbRow = dbByDispatch.get(res.dispatch_id) || {};\n  const pairRow = pairedByDispatch.get(res.dispatch_id) || {};\n  if (dbRow.error) {\n    outcomes.push({\n      ia_number: ev.ia_number,\n      test_id: ev.test_id,\n      action_type: ev.action_type,\n      action_id: ev.action_id,\n      created_new: ev.created_new,\n      assigned_faculty_id: ev.assigned_faculty_id,\n      recipient_role: ev.recipient_role,\n      recipient_masked: ev.recipient_masked,\n      dispatch_id: res.dispatch_id,\n      parent_notified: Boolean(ev.parent_notified),\n      faculty_notified: Boolean(ev.faculty_notified),\n      outcome: 'DB_RECORD_FAILED',\n      delivery_status: pairRow.sanitized_error ? 'failed' : 'pending',\n      sent: false,\n      error: redact(dbRow.error.message || dbRow.error)\n    });\n    continue;\n  }\n  const sentOk = dbRow.delivery_status === 'sent' && !pairRow.sanitized_error;\n  outcomes.push({\n    ia_number: ev.ia_number,\n    test_id: ev.test_id,\n    action_type: ev.action_type,\n    action_id: ev.action_id,\n    created_new: ev.created_new,\n    assigned_faculty_id: ev.assigned_faculty_id,\n    recipient_role: ev.recipient_role,\n    recipient_masked: ev.recipient_masked,\n    dispatch_id: res.dispatch_id,\n    parent_notified: dbRow.parent_notified !== undefined ? Boolean(dbRow.parent_notified) : Boolean(ev.parent_notified),\n    faculty_notified: dbRow.faculty_notified !== undefined ? Boolean(dbRow.faculty_notified) : Boolean(ev.faculty_notified),\n    outcome: sentOk ? 'SENT' : 'GATEWAY_FAILED',\n    delivery_status: dbRow.delivery_status || 'failed',\n    gateway_message_id: dbRow.gateway_message_id || null,\n    retry_count: Number(dbRow.retry_count || 0),\n    sent_at: dbRow.sent_at || null,\n    last_error: dbRow.last_error || pairRow.sanitized_error || null,\n    sent: sentOk,\n    ...(sentOk ? {} : { error: dbRow.last_error || pairRow.sanitized_error || 'WAHA remedial alert failed' })\n  });\n}\n\nconst hardErrors = outcomes.filter((o) => o.error);\nlet status = 'completed';\nif (hardErrors.length > 0 && outcomes.some((o) => o.sent || o.outcome === 'DRY_RUN' || o.outcome === 'DUPLICATE_SKIPPED' || o.outcome === 'SKIPPED_NONE')) {\n  status = 'completed_with_failures';\n} else if (hardErrors.length > 0) {\n  status = 'failed';\n}\n\nreturn [{\n  json: {\n    status,\n    dry_run: Boolean(init.dry_run),\n    policy_threshold: init.policy_threshold,\n    policy_configured: init.policy_configured,\n    policy_fallback_used: Boolean(init.policy_fallback_used),\n    ...(init.policy_error ? { policy_error: init.policy_error } : {}),\n    total: outcomes.length,\n    sent: outcomes.filter((o) => o.outcome === 'SENT').length,\n    dry_run_count: outcomes.filter((o) => o.outcome === 'DRY_RUN').length,\n    duplicate_skipped: outcomes.filter((o) => o.outcome === 'DUPLICATE_SKIPPED').length,\n    skipped_none: outcomes.filter((o) => o.outcome === 'SKIPPED_NONE').length,\n    blocked: outcomes.filter((o) => o.outcome === 'LIVE_SEND_BLOCKED').length,\n    failed: hardErrors.length,\n    outcomes,\n    ...(hardErrors.length > 0 ? { ia_number: hardErrors[0].ia_number, test_id: hardErrors[0].test_id, action_id: hardErrors[0].action_id, error: hardErrors.map((h) => `${h.ia_number || 'UNKNOWN'}(${h.action_type || 'NONE'}): ${h.error}`).join('; ') } : {})\n  }\n}];"
+      },
+      "id": "wf7-summary",
+      "name": "Summarize WF7 Outcomes",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [3640, 240]
+    }
+  ],
+  "connections": {
+    "Execute Workflow Trigger": {
+      "main": [[{ "node": "Fetch Authoritative Exam Policy", "type": "main", "index": 0 }]]
+    },
+    "Fetch Authoritative Exam Policy": {
+      "main": [[{ "node": "Validate Student Eligibility & Safety Config", "type": "main", "index": 0 }]]
+    },
+    "Validate Student Eligibility & Safety Config": {
+      "main": [[{ "node": "Has Eligible Remedial/Retest Records?", "type": "main", "index": 0 }]]
+    },
+    "Has Eligible Remedial/Retest Records?": {
+      "main": [
+        [{ "node": "Expand Eligible Action Items", "type": "main", "index": 0 }],
+        [{ "node": "Summarize WF7 Outcomes", "type": "main", "index": 0 }]
+      ]
+    },
+    "Expand Eligible Action Items": {
+      "main": [[{ "node": "Create Idempotent Remedial/Retest Record", "type": "main", "index": 0 }]]
+    },
+    "Create Idempotent Remedial/Retest Record": {
+      "main": [[{ "node": "Prepare Parent & Faculty Notifications", "type": "main", "index": 0 }]]
+    },
+    "Prepare Parent & Faculty Notifications": {
+      "main": [[{ "node": "Any Notifications to Reserve?", "type": "main", "index": 0 }]]
+    },
+    "Any Notifications to Reserve?": {
+      "main": [
+        [{ "node": "Expand Notification Reservations", "type": "main", "index": 0 }],
+        [{ "node": "Summarize WF7 Outcomes", "type": "main", "index": 0 }]
+      ]
+    },
+    "Expand Notification Reservations": {
+      "main": [[{ "node": "Reserve Idempotent Remedial Alert", "type": "main", "index": 0 }]]
+    },
+    "Reserve Idempotent Remedial Alert": {
+      "main": [[{ "node": "Filter Newly Reserved Notifications", "type": "main", "index": 0 }]]
+    },
+    "Filter Newly Reserved Notifications": {
+      "main": [[{ "node": "Live Send Enabled (Not Dry Run)?", "type": "main", "index": 0 }]]
+    },
+    "Live Send Enabled (Not Dry Run)?": {
+      "main": [
+        [{ "node": "Expand Live Notifications", "type": "main", "index": 0 }],
+        [{ "node": "Summarize WF7 Outcomes", "type": "main", "index": 0 }]
+      ]
+    },
+    "Expand Live Notifications": {
+      "main": [[{ "node": "WhatsApp Adapter Send Remedial Alert", "type": "main", "index": 0 }]]
+    },
+    "WhatsApp Adapter Send Remedial Alert": {
+      "main": [[{ "node": "Pair Remedial Delivery Result", "type": "main", "index": 0 }]]
+    },
+    "Pair Remedial Delivery Result": {
+      "main": [[{ "node": "Record Remedial Delivery & Action Flags", "type": "main", "index": 0 }]]
+    },
+    "Record Remedial Delivery & Action Flags": {
+      "main": [[{ "node": "Summarize WF7 Outcomes", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "errorWorkflow": "WF8_ERROR_HANDLING_MONITORING"
+  }
+}

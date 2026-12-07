@@ -1,0 +1,55 @@
+{
+  "exam_source_type": "phase2_independent",
+  "test_id": "DUMMY-SUN-MATH-20261206",
+  "exam_date": "2026-12-06",
+  "class": "10",
+  "board": "Stateboard",
+  "subject": "Mathematics",
+  "subject_topic": "Quadratic Equations",
+  "max_marks": 50,
+  "records": [
+    {
+      "ia_number": "IA9001",
+      "student_name": "Dummy Topper A",
+      "marks_obtained": 50,
+      "is_absent": false
+    },
+    {
+      "ia_number": "IA9002",
+      "student_name": "Dummy Tied B",
+      "marks_obtained": 40,
+      "is_absent": false
+    },
+    {
+      "ia_number": "IA9003",
+      "student_name": "Dummy Tied C",
+      "marks_obtained": 40,
+      "is_absent": false
+    },
+    {
+      "ia_number": "IA9004",
+      "student_name": "Dummy Remedial D",
+      "marks_obtained": 20,
+      "is_absent": false
+    },
+    {
+      "ia_number": "IA9005",
+      "student_name": "Dummy Zero Score E",
+      "marks_obtained": 0,
+      "is_absent": false
+    },
+    {
+      "ia_number": "IA9006",
+      "student_name": "Dummy Absent F",
+      "marks_obtained": null,
+      "is_absent": true
+    }
+  ],
+  "prior_history": {
+    "IA9001": [
+      { "exam_date": "2026-11-29", "test_id": "DUMMY-SUN-MATH-20261129", "subject_topic": "Polynomials", "marks_obtained": 46, "max_marks": 50, "percentage": 92 },
+      { "exam_date": "2026-11-22", "test_id": "DUMMY-SUN-MATH-20261122", "subject_topic": "Linear Equations", "marks_obtained": 44, "max_marks": 50, "percentage": 88 },
+      { "exam_date": "2026-11-15", "test_id": "DUMMY-SUN-MATH-20261115", "subject_topic": "Real Numbers", "marks_obtained": 42, "max_marks": 50, "percentage": 84 }
+    ]
+  }
+}

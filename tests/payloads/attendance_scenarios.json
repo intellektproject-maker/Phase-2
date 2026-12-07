@@ -1,0 +1,64 @@
+{
+  "dummy_students": [
+    {
+      "ia_number": "IA9001",
+      "student_name": "Dummy Student One",
+      "class": "10",
+      "board": "Stateboard",
+      "batch": "Regular Batch",
+      "parent_phone": "9000000001",
+      "student_phone": "+919000000002"
+    },
+    {
+      "ia_number": "IA9002",
+      "student_name": "Dummy Student Two",
+      "class": "10",
+      "board": "CBSE",
+      "batch": "Regular Batch",
+      "parent_phone": "+91 90000-00003",
+      "student_phone": "09000000004"
+    }
+  ],
+  "scenarios": [
+    {
+      "name": "Present_Offline morning session",
+      "date": "2026-12-06",
+      "batch_code": "10-CBSE-REG",
+      "subject": "Mathematics",
+      "session_id": "S1",
+      "student_ia_number": "IA9001",
+      "student_name": "Dummy Student One",
+      "attendance_status": "Present_Offline"
+    },
+    {
+      "name": "Present_Online afternoon same date same subject different session",
+      "date": "2026-12-06",
+      "batch_code": "10-CBSE-REG",
+      "subject": "Mathematics",
+      "session_id": "S2",
+      "student_ia_number": "IA9001",
+      "student_name": "Dummy Student One",
+      "attendance_status": "Present_Online"
+    },
+    {
+      "name": "Same date different subject",
+      "date": "2026-12-06",
+      "batch_code": "10-CBSE-REG",
+      "subject": "Physics",
+      "session_id": "S1",
+      "student_ia_number": "IA9001",
+      "student_name": "Dummy Student One",
+      "attendance_status": "Absent"
+    },
+    {
+      "name": "Excused_Leave explicit",
+      "date": "2026-12-07",
+      "batch_code": "10-CBSE-REG",
+      "subject": "Physics",
+      "session_id": "S1",
+      "student_ia_number": "IA9001",
+      "student_name": "Dummy Student One",
+      "attendance_status": "Excused_Leave"
+    }
+  ]
+}

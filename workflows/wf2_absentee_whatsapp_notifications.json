@@ -1,0 +1,316 @@
+{
+  "name": "Phase 2 - WF2 Absentee WhatsApp Notifications",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## WF2: Instant Absentee WhatsApp Notifications\n- Double-checks phase2_approved_leave before notifying\n- Fetches parent_phone from phase2_student_contacts (never assumes students.phone)\n- Normalizes phone to E.164\n- Uses idempotency_key including recipient_role=parent & message_type=absentee_alert\n- Enforces WHATSAPP_DRY_RUN=true by default via Provider Adapter",
+        "height": 220,
+        "width": 440
+      },
+      "id": "wf2-note",
+      "name": "Workflow Documentation",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [140, 40]
+    },
+    {
+      "parameters": {},
+      "id": "wf2-trigger",
+      "name": "Execute Workflow Trigger",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [140, 320]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT\n  $1::varchar AS req_attendance_id,\n  al.attendance_id,\n  al.attendance_date,\n  al.ia_number,\n  al.student_name,\n  al.effective_status,\n  sc.parent_phone,\n  EXISTS (\n    SELECT 1 FROM phase2_approved_leave l\n    WHERE UPPER(TRIM(l.ia_number)) = UPPER(TRIM(al.ia_number))\n      AND l.status = 'Approved'\n      AND al.attendance_date BETWEEN l.start_date AND l.end_date\n      AND (l.subject_id IS NULL OR l.subject_id = al.subject_id)\n  ) AS has_approved_leave\nFROM (SELECT 1) AS driver\nLEFT JOIN phase2_attendance_log al ON al.attendance_id = $1\nLEFT JOIN phase2_student_contacts sc ON UPPER(TRIM(sc.ia_number)) = UPPER(TRIM(al.ia_number))\nLIMIT 1;",
+        "options": {
+          "queryReplacement": "={{ [$json.attendance_id] }}"
+        }
+      },
+      "id": "wf2-fetch-context",
+      "name": "Check Approved Leave & Parent Contact",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [380, 320],
+      "credentials": {
+        "postgres": {
+          "id": "POSTGRES_PHASE2_CREDENTIAL",
+          "name": "Intellekt Testing Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const rows = $input.all().map((i) => i.json || {});\nconst envDryRun = String($env.WHATSAPP_DRY_RUN ?? 'true').trim().toLowerCase() !== 'false';\nconst provider = String($env.WHATSAPP_PROVIDER || 'dry_run').trim().toLowerCase();\nconst dryRun = envDryRun || provider === 'dry_run';\n\nconst evaluated = [];\nconst eligible = [];\n\nfor (const row of rows) {\n  if (!row.attendance_id) {\n    evaluated.push({\n      attendance_id: row.req_attendance_id || null,\n      ia_number: null,\n      outcome: 'NOT_FOUND',\n      error: 'Attendance record not found'\n    });\n    continue;\n  }\n  if (row.has_approved_leave === true || row.effective_status !== 'Absent') {\n    evaluated.push({\n      attendance_id: row.attendance_id,\n      ia_number: row.ia_number,\n      outcome: 'APPROVED_LEAVE_SKIPPED',\n      effective_status: row.effective_status,\n      has_approved_leave: Boolean(row.has_approved_leave)\n    });\n    continue;\n  }\n\n  let digits = String(row.parent_phone || '').trim().replace(/[^\\d+]/g, '');\n  if (digits.startsWith('+')) {\n    digits = digits.slice(1).replace(/\\D/g, '');\n  } else {\n    digits = digits.replace(/\\D/g, '');\n    if (digits.startsWith('0') && digits.length === 11) digits = '91' + digits.slice(1);\n    else if (digits.length === 10) digits = '91' + digits;\n  }\n\n  const masked = digits.length > 4 ? '******' + digits.slice(-4) : (digits ? '****' : '[NO_PHONE]');\n  if (!digits || digits.length < 10 || digits.length > 15) {\n    evaluated.push({\n      attendance_id: row.attendance_id,\n      ia_number: row.ia_number,\n      parent_masked: masked,\n      outcome: 'INVALID_OR_MISSING_PHONE',\n      error: `Invalid or missing parent phone for ${row.ia_number}`\n    });\n    continue;\n  }\n\n  const e164 = '+' + digits;\n  const idempotencyKey = `wa:WF2:${row.attendance_id}:${row.ia_number}:PARENT:ABSENTEE_ALERT`;\n  const message = `Dear Parent,\\n\\nYour child ${row.student_name} was marked absent from today's class at Intellekt Academy.\\n\\nKindly contact the academy if this absence was unplanned.\\n\\nRegards,\\nIntellekt Academy.`;\n  const prepared = {\n    attendance_id: row.attendance_id,\n    attendance_date: row.attendance_date,\n    ia_number: row.ia_number,\n    student_name: row.student_name,\n    effective_status: row.effective_status,\n    parent_e164: e164,\n    parent_masked: masked,\n    idempotency_key: idempotencyKey,\n    message,\n    gateway_provider: dryRun ? 'dry_run' : provider,\n    dry_run: dryRun,\n    outcome: 'ELIGIBLE'\n  };\n  evaluated.push({\n    attendance_id: prepared.attendance_id,\n    ia_number: prepared.ia_number,\n    parent_masked: prepared.parent_masked,\n    idempotency_key: prepared.idempotency_key,\n    dry_run: dryRun,\n    outcome: 'ELIGIBLE'\n  });\n  eligible.push(prepared);\n}\n\nreturn [{\n  json: {\n    evaluated,\n    eligible,\n    has_eligible: eligible.length > 0,\n    dry_run: dryRun\n  }\n}];"
+      },
+      "id": "wf2-prepare-msg",
+      "name": "Normalize Phone & Build Idempotent Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [620, 320]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.has_eligible }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "wf2-leave-if",
+      "name": "Any Eligible Unexcused Absentees?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [840, 320]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const state = $('Normalize Phone & Build Idempotent Payload').first().json;\nreturn (state.eligible || []).map((r) => ({ json: r }));"
+      },
+      "id": "wf2-expand-eligible",
+      "name": "Expand Eligible Absentees",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1040, 260]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH res AS (\n  INSERT INTO phase2_whatsapp_dispatch (idempotency_key, workflow_name, ia_number, recipient_role, recipient_phone_masked, message_type, gateway_provider, delivery_status)\n  VALUES ($1, 'WF2', $2, 'parent', $3, 'absentee_alert', $4, $5)\n  ON CONFLICT (idempotency_key) DO NOTHING\n  RETURNING id, delivery_status\n)\nSELECT\n  (res.id IS NOT NULL) AS reserved_new,\n  COALESCE(res.id, existing.id) AS dispatch_id,\n  COALESCE(res.delivery_status, existing.delivery_status) AS delivery_status,\n  $1::varchar AS idempotency_key,\n  $6::varchar AS attendance_id,\n  $2::varchar AS ia_number,\n  $3::varchar AS parent_masked,\n  $7::boolean AS dry_run\nFROM (SELECT 1) AS driver\nLEFT JOIN res ON TRUE\nLEFT JOIN phase2_whatsapp_dispatch existing\n  ON res.id IS NULL AND existing.idempotency_key = $1;",
+        "options": {
+          "queryReplacement": "={{ [$json.idempotency_key, $json.ia_number, $json.parent_masked, $json.gateway_provider, $json.dry_run ? 'dry_run' : 'pending', $json.attendance_id, $json.dry_run] }}"
+        }
+      },
+      "id": "wf2-reserve-dispatch",
+      "name": "Reserve Idempotent WhatsApp Dispatch",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1240, 260],
+      "credentials": {
+        "postgres": {
+          "id": "POSTGRES_PHASE2_CREDENTIAL",
+          "name": "Intellekt Testing Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const reservations = $input.all().map((i) => i.json || {});\nconst eligible = $('Expand Eligible Absentees').all().map((i) => i.json || {});\nconst byKey = new Map(eligible.map((e) => [e.idempotency_key, e]));\nconst newlyReserved = [];\nfor (const res of reservations) {\n  if (res.reserved_new === true && res.dispatch_id) {\n    const orig = byKey.get(res.idempotency_key) || {};\n    newlyReserved.push({\n      ...orig,\n      dispatch_id: res.dispatch_id,\n      reserved_new: true,\n      delivery_status: res.delivery_status\n    });\n  }\n}\nreturn [{\n  json: {\n    reservations,\n    newly_reserved: newlyReserved,\n    has_new: newlyReserved.length > 0,\n    dry_run: newlyReserved.length > 0 ? Boolean(newlyReserved[0].dry_run) : true\n  }\n}];"
+      },
+      "id": "wf2-filter-reserved",
+      "name": "Filter Newly Reserved Dispatch",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1440, 260]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.has_new }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "wf2-new-dispatch-if",
+      "name": "Any Newly Reserved Dispatch?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [1640, 260]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const state = $('Filter Newly Reserved Dispatch').first().json;\nreturn (state.newly_reserved || []).map((r) => ({ json: r }));"
+      },
+      "id": "wf2-expand-reserved",
+      "name": "Expand Newly Reserved",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1840, 200]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.dry_run === false && $json.reserved_new === true && Boolean($json.dispatch_id) }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "wf2-dryrun-if",
+      "name": "Live Send Enabled (Not Dry Run)?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [2040, 200]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.WAHA_BASE_URL + '/api/sendText' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Api-Key",
+              "value": "={{ $env.WAHA_API_KEY }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ session: $env.WAHA_SESSION || 'default', chatId: $json.parent_e164.replace('+','') + '@c.us', text: $json.message }) }}",
+        "options": {}
+      },
+      "id": "wf2-waha-send",
+      "name": "WhatsApp Adapter Send Text",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2240, 120],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE phase2_whatsapp_dispatch\nSET delivery_status = CASE WHEN $3::text IS NULL THEN 'sent' ELSE 'failed' END,\n    gateway_message_id = CASE WHEN $3::text IS NULL THEN COALESCE($2, gateway_message_id) ELSE gateway_message_id END,\n    sent_at = CASE WHEN $3::text IS NULL THEN NOW() ELSE sent_at END,\n    retry_count = CASE WHEN $3::text IS NULL THEN retry_count ELSE retry_count + 1 END,\n    last_error = $3,\n    updated_at = NOW()\nWHERE id = $1\nRETURNING id AS dispatch_id, ia_number, delivery_status, gateway_message_id, sent_at, last_error;",
+        "options": {
+          "queryReplacement": "={{ [$('Expand Newly Reserved').item.json.dispatch_id, $json.error ? null : (String($json.id || $json.message_id || ($json.key && $json.key.id) || '').trim() || null), $json.error ? String($json.error.message || $json.error).replace(/postgres(?:ql)?:\\/\\/[^\\s'\"]+/gi, '[REDACTED_DB_URL]').slice(0, 500) : null] }}"
+        }
+      },
+      "id": "wf2-record-dispatch",
+      "name": "Record Gateway Dispatch Result",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2440, 120],
+      "credentials": {
+        "postgres": {
+          "id": "POSTGRES_PHASE2_CREDENTIAL",
+          "name": "Intellekt Testing Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE phase2_attendance_log SET parent_alert_sent = $2, updated_at = NOW() WHERE attendance_id = $1\nRETURNING attendance_id, ia_number, parent_alert_sent;",
+        "options": {
+          "queryReplacement": "={{ [$('Expand Newly Reserved').item.json.attendance_id, $json.delivery_status === 'sent'] }}"
+        }
+      },
+      "id": "wf2-update-log",
+      "name": "Update Parent_Alert_Sent Flag",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2640, 120],
+      "credentials": {
+        "postgres": {
+          "id": "POSTGRES_PHASE2_CREDENTIAL",
+          "name": "Intellekt Testing Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE phase2_attendance_log SET parent_alert_sent = FALSE, updated_at = NOW() WHERE attendance_id = $1\nRETURNING attendance_id, ia_number, parent_alert_sent;",
+        "options": {
+          "queryReplacement": "={{ [$json.attendance_id] }}"
+        }
+      },
+      "id": "wf2-update-log-dryrun",
+      "name": "Update Parent_Alert_Sent Flag (Dry Run)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2440, 280],
+      "credentials": {
+        "postgres": {
+          "id": "POSTGRES_PHASE2_CREDENTIAL",
+          "name": "Intellekt Testing Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const state = $('Normalize Phone & Build Idempotent Payload').first().json;\nconst safeAll = (name) => {\n  try {\n    return $(name).all().map((i) => i.json || {});\n  } catch (_) {\n    return [];\n  }\n};\n\nconst reservationRows = safeAll('Reserve Idempotent WhatsApp Dispatch');\nconst resByKey = new Map(reservationRows.map((r) => [r.idempotency_key, r]));\nconst liveRows = safeAll('Record Gateway Dispatch Result');\nconst liveById = new Map(liveRows.map((r) => [r.dispatch_id, r]));\n\nconst outcomes = (state.evaluated || []).map((ev) => {\n  if (ev.outcome !== 'ELIGIBLE') return ev;\n  const res = resByKey.get(ev.idempotency_key);\n  if (!res || res.reserved_new !== true) {\n    return {\n      attendance_id: ev.attendance_id,\n      ia_number: ev.ia_number,\n      parent_masked: ev.parent_masked,\n      dispatch_id: res ? res.dispatch_id : null,\n      outcome: 'DUPLICATE_SKIPPED',\n      delivery_status: res ? res.delivery_status : 'duplicate',\n      parent_alert_sent: false\n    };\n  }\n  if (ev.dry_run) {\n    return {\n      attendance_id: ev.attendance_id,\n      ia_number: ev.ia_number,\n      parent_masked: ev.parent_masked,\n      dispatch_id: res.dispatch_id,\n      outcome: 'DRY_RUN',\n      delivery_status: 'dry_run',\n      parent_alert_sent: false\n    };\n  }\n  const live = liveById.get(res.dispatch_id) || {};\n  const sentOk = live.delivery_status === 'sent';\n  return {\n    attendance_id: ev.attendance_id,\n    ia_number: ev.ia_number,\n    parent_masked: ev.parent_masked,\n    dispatch_id: res.dispatch_id,\n    outcome: sentOk ? 'SENT' : 'GATEWAY_FAILED',\n    delivery_status: live.delivery_status || 'failed',\n    gateway_message_id: live.gateway_message_id || null,\n    sent_at: live.sent_at || null,\n    last_error: live.last_error || null,\n    parent_alert_sent: sentOk\n  };\n});\n\nreturn [{\n  json: {\n    status: outcomes.some((o) => o.outcome === 'GATEWAY_FAILED' || o.outcome === 'INVALID_OR_MISSING_PHONE') ? 'completed_with_failures' : 'completed',\n    dry_run: Boolean(state.dry_run),\n    total: outcomes.length,\n    outcomes\n  }\n}];"
+      },
+      "id": "wf2-summary",
+      "name": "Summarize WF2 Outcomes",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2840, 280]
+    }
+  ],
+  "connections": {
+    "Execute Workflow Trigger": {
+      "main": [[{ "node": "Check Approved Leave & Parent Contact", "type": "main", "index": 0 }]]
+    },
+    "Check Approved Leave & Parent Contact": {
+      "main": [[{ "node": "Normalize Phone & Build Idempotent Payload", "type": "main", "index": 0 }]]
+    },
+    "Normalize Phone & Build Idempotent Payload": {
+      "main": [[{ "node": "Any Eligible Unexcused Absentees?", "type": "main", "index": 0 }]]
+    },
+    "Any Eligible Unexcused Absentees?": {
+      "main": [
+        [{ "node": "Expand Eligible Absentees", "type": "main", "index": 0 }],
+        [{ "node": "Summarize WF2 Outcomes", "type": "main", "index": 0 }]
+      ]
+    },
+    "Expand Eligible Absentees": {
+      "main": [[{ "node": "Reserve Idempotent WhatsApp Dispatch", "type": "main", "index": 0 }]]
+    },
+    "Reserve Idempotent WhatsApp Dispatch": {
+      "main": [[{ "node": "Filter Newly Reserved Dispatch", "type": "main", "index": 0 }]]
+    },
+    "Filter Newly Reserved Dispatch": {
+      "main": [[{ "node": "Any Newly Reserved Dispatch?", "type": "main", "index": 0 }]]
+    },
+    "Any Newly Reserved Dispatch?": {
+      "main": [
+        [{ "node": "Expand Newly Reserved", "type": "main", "index": 0 }],
+        [{ "node": "Summarize WF2 Outcomes", "type": "main", "index": 0 }]
+      ]
+    },
+    "Expand Newly Reserved": {
+      "main": [[{ "node": "Live Send Enabled (Not Dry Run)?", "type": "main", "index": 0 }]]
+    },
+    "Live Send Enabled (Not Dry Run)?": {
+      "main": [
+        [{ "node": "WhatsApp Adapter Send Text", "type": "main", "index": 0 }],
+        [{ "node": "Update Parent_Alert_Sent Flag (Dry Run)", "type": "main", "index": 0 }]
+      ]
+    },
+    "WhatsApp Adapter Send Text": {
+      "main": [[{ "node": "Record Gateway Dispatch Result", "type": "main", "index": 0 }]]
+    },
+    "Record Gateway Dispatch Result": {
+      "main": [[{ "node": "Update Parent_Alert_Sent Flag", "type": "main", "index": 0 }]]
+    },
+    "Update Parent_Alert_Sent Flag": {
+      "main": [[{ "node": "Summarize WF2 Outcomes", "type": "main", "index": 0 }]]
+    },
+    "Update Parent_Alert_Sent Flag (Dry Run)": {
+      "main": [[{ "node": "Summarize WF2 Outcomes", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "errorWorkflow": "WF8_ERROR_HANDLING_MONITORING"
+  }
+}

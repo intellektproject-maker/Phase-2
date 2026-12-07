@@ -1,0 +1,37 @@
+{
+  "attendance_policy": {
+    "present_statuses": ["Present_Offline", "Present_Online"],
+    "excused_statuses": ["Excused_Leave"],
+    "exclude_excused_from_denominator": true,
+    "total_classes_mode": "batch_conducted_sessions",
+    "low_attendance_threshold_pct": 80,
+    "low_attendance_scope": "subject_wise",
+    "supported_scopes": ["subject_wise", "overall"],
+    "policy_status": "proposed_pending_academy_approval"
+  },
+  "exam_policy": {
+    "remedial_threshold_pct": 50,
+    "tie_ranking_method": "standard_competition_1_1_3",
+    "trend_window": 3,
+    "exclude_absent_from_average": true
+  },
+  "board_normalization_map": {
+    "cbse": "CBSE",
+    "icse": "ICSE",
+    "isc": "ISC",
+    "state board": "State Board",
+    "stateboard": "State Board",
+    "state": "State Board"
+  },
+  "batch_type_map": {
+    "regular batch": "REG",
+    "regular": "REG",
+    "test batch": "TST",
+    "weekend batch": "WKD"
+  },
+  "whatsapp_policy": {
+    "dry_run": true,
+    "provider": "dry_run",
+    "default_country_code": "91"
+  }
+}

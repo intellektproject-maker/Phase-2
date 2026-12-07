@@ -1,0 +1,334 @@
+{
+  "name": "Phase 2 - WF5 PDF Scorecard Generation",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## WF5: Individual PDF Scorecard Generation\n- Triggered per present student from WF4\n- Renders branded HTML template (/data/phase2/templates/scorecard.html)\n- Converts HTML -> PDF via Gotenberg Chromium sidecar (http://gotenberg:3000/forms/chromium/convert/html)\n- Marks pdf_generated=true in phase2_exam_results\n- Passes binary PDF + metadata to WF6 WhatsApp Scorecard Dispatch",
+        "height": 220,
+        "width": 440
+      },
+      "id": "wf5-note",
+      "name": "Workflow Documentation",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [140, 40]
+    },
+    {
+      "parameters": {},
+      "id": "wf5-trigger",
+      "name": "Execute Workflow Trigger",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [140, 320]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const items = $input.all();\nconst eligibleRecords = [];\nconst skippedAbsent = [];\nconst invalidRecords = [];\n\nconst sanitizeToken = (val, fallback) => {\n  const cleaned = String(val ?? '')\n    .trim()\n    .replace(/[^A-Za-z0-9._-]+/g, '_')\n    .replace(/\\.{2,}/g, '_')\n    .replace(/_+/g, '_')\n    .replace(/^[_.-]+|[_.-]+$/g, '')\n    .slice(0, 64);\n  return cleaned || fallback;\n};\n\nfor (let idx = 0; idx < items.length; idx++) {\n  const r = items[idx]?.json || {};\n  const rawTestId = String(r.test_id ?? '').trim();\n  const rawIa = String(r.ia_number ?? '').trim();\n  const isAbsent = r.is_absent === true || String(r.is_absent).toLowerCase() === 'true' || String(r.marks_obtained ?? '').trim().toUpperCase() === 'A';\n  if (isAbsent) {\n    skippedAbsent.push({ ia_number: rawIa || null, test_id: rawTestId || null, outcome: 'SKIPPED_ABSENT', pdf_generated: false, sent_to_wf6: false });\n    continue;\n  }\n  if (!rawTestId || !rawIa) {\n    invalidRecords.push({\n      ia_number: rawIa || null,\n      test_id: rawTestId || null,\n      outcome: 'VALIDATION_ERROR',\n      pdf_generated: false,\n      sent_to_wf6: false,\n      error: 'Missing required test_id or ia_number for scorecard generation'\n    });\n    continue;\n  }\n  const safeTestId = sanitizeToken(rawTestId, 'exam');\n  const safeIa = sanitizeToken(rawIa, 'student');\n  eligibleRecords.push({\n    ...r,\n    test_id: rawTestId,\n    ia_number: rawIa,\n    is_absent: false,\n    pdf_filename: `${safeTestId}_${safeIa}_scorecard.pdf`,\n    _eligible_index: eligibleRecords.length\n  });\n}\n\nreturn [{\n  json: {\n    has_eligible: eligibleRecords.length > 0,\n    eligible_records: eligibleRecords,\n    skipped_absent: skippedAbsent,\n    invalid_records: invalidRecords,\n    total_received: items.length\n  }\n}];"
+      },
+      "id": "wf5-classify",
+      "name": "Classify & Filter Eligible Students",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [360, 320]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.has_eligible }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "wf5-has-eligible-if",
+      "name": "Has Eligible Present Students?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [580, 320]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const fs = require('fs');\nconst env = $('Classify & Filter Eligible Students').first().json;\nconst eligible = env.eligible_records || [];\nif (eligible.length === 0) return [];\n\nconst tplPath = $env.SCORECARD_TEMPLATE_PATH || '/data/phase2/templates/scorecard.html';\nlet tpl = '';\ntry {\n  tpl = fs.readFileSync(tplPath, 'utf8');\n} catch (err) {\n  return eligible.map((r) => ({\n    json: {\n      ...r,\n      _render_ok: false,\n      pdf_generated: false,\n      _stage: 'render_html',\n      error: `Failed to read scorecard template: ${err && err.message ? err.message : String(err)}`\n    }\n  }));\n}\n\nconst esc = (v) => String(v ?? '')\n  .replace(/&/g, '&amp;')\n  .replace(/</g, '&lt;')\n  .replace(/>/g, '&gt;')\n  .replace(/\"/g, '&quot;')\n  .replace(/'/g, '&#39;');\n\nconst replaceToken = (str, token, value) => str.split(token).join(String(value ?? ''));\n\nreturn eligible.map((r) => {\n  const pctNum = Number(r.percentage);\n  const statusText = r.remedial_flag === 'REMEDIAL_CLASS'\n    ? 'REMEDIAL CLASS RECOMMENDED (< 50%)'\n    : (Number.isFinite(pctNum) && pctNum >= 75 ? 'DISTINCTION / GOOD STANDING' : 'SATISFACTORY');\n  const statusClass = r.remedial_flag === 'REMEDIAL_CLASS' ? 'status-remedial' : 'status-good';\n  const trend = Array.isArray(r.trend_last_3) ? r.trend_last_3 : [];\n  const trendHtml = trend.length === 0\n    ? '<p style=\"color:#64748b;margin:4px 0;\">No prior Sunday examination records available.</p>'\n    : `<table class=\"trend-table\"><thead><tr><th>Exam Date</th><th>Test ID</th><th>Topic</th><th>Marks</th><th>Percentage</th></tr></thead><tbody>${trend.map((t) => `<tr><td>${esc(t.exam_date)}</td><td>${esc(t.test_id)}</td><td>${esc(t.subject_topic || '-')}</td><td>${esc(t.marks_obtained)} / ${esc(t.max_marks)}</td><td>${esc(t.percentage)}%</td></tr>`).join('')}</tbody></table>`;\n\n  let html = tpl;\n  const replacements = [\n    ['{{LOGO_SLOT}}', 'LOGO PENDING'],\n    ['{{TEST_ID}}', esc(r.test_id)],\n    ['{{STUDENT_NAME}}', esc(r.student_name)],\n    ['{{IA_NUMBER}}', esc(r.ia_number)],\n    ['{{CLASS_NAME}}', esc(r.class_name)],\n    ['{{BOARD}}', esc(r.normalized_board || r.raw_board || '')],\n    ['{{SUBJECT_NAME}}', esc(r.subject_name)],\n    ['{{EXAM_DATE}}', esc(r.exam_date)],\n    ['{{SUBJECT_TOPIC}}', esc(r.subject_topic || 'General')],\n    ['{{MARKS_OBTAINED}}', esc(r.marks_obtained)],\n    ['{{MAX_MARKS}}', esc(r.max_marks)],\n    ['{{PERCENTAGE}}', esc(r.percentage)],\n    ['{{BATCH_RANK}}', esc(r.batch_rank)],\n    ['{{BATCH_AVERAGE}}', esc(r.batch_average ?? 'N/A')],\n    ['{{STATUS_CLASS}}', statusClass],\n    ['{{PERFORMANCE_STATUS}}', esc(statusText)],\n    ['{{TREND_TABLE_HTML}}', trendHtml]\n  ];\n  for (const [token, val] of replacements) {\n    html = replaceToken(html, token, val);\n  }\n\n  return {\n    json: { ...r, _render_ok: true },\n    binary: {\n      index_html: {\n        data: Buffer.from(html, 'utf8').toString('base64'),\n        mimeType: 'text/html',\n        fileName: 'index.html'\n      }\n    }\n  };\n});"
+      },
+      "id": "wf5-render-html",
+      "name": "Render Branded Scorecard HTML",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [800, 220]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json._render_ok }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "wf5-has-rendered-if",
+      "name": "HTML Rendered Successfully?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [1020, 220]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.GOTENBERG_URL || 'http://gotenberg:3000') + '/forms/chromium/convert/html' }}",
+        "sendBody": true,
+        "contentType": "multipart-form-data",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "parameterType": "formBinaryData",
+              "name": "files",
+              "inputDataFieldName": "index_html"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "file",
+              "outputPropertyName": "scorecard_pdf"
+            }
+          }
+        }
+      },
+      "id": "wf5-gotenberg",
+      "name": "Convert HTML to PDF (Gotenberg)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1240, 140],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const rendered = $('Render Branded Scorecard HTML').all().filter((i) => i.json && i.json._render_ok === true);\nconst gotenbergOut = $input.all();\nconst redact = (msg) => String(msg || 'Gotenberg PDF conversion failed')\n  .replace(/postgres(?:ql)?:\\/\\/[^\\s'\"]+/gi, '[REDACTED_DB_URL]')\n  .slice(0, 500);\n\nconst paired = [];\nfor (let i = 0; i < gotenbergOut.length; i++) {\n  const out = gotenbergOut[i] || {};\n  const p = Array.isArray(out.pairedItem) ? out.pairedItem[0] : out.pairedItem;\n  const idx = p && Number.isInteger(p.item) && p.item >= 0 && p.item < rendered.length ? p.item : i;\n  const srcItem = rendered[idx];\n  if (!srcItem) {\n    throw new Error(`Unable to pair Gotenberg result index ${i} with rendered student item`);\n  }\n  const src = srcItem.json;\n  const pdfBin = out.binary && out.binary.scorecard_pdf;\n  if (out.json && out.json.error) {\n    paired.push({\n      json: {\n        ...src,\n        _pdf_ok: false,\n        pdf_generated: false,\n        _stage: 'gotenberg',\n        error: redact(out.json.error.message || out.json.error)\n      },\n      pairedItem: { item: idx }\n    });\n    continue;\n  }\n  if (!pdfBin || !pdfBin.data) {\n    paired.push({\n      json: {\n        ...src,\n        _pdf_ok: false,\n        pdf_generated: false,\n        _stage: 'gotenberg',\n        error: 'Gotenberg did not return scorecard_pdf binary data'\n      },\n      pairedItem: { item: idx }\n    });\n    continue;\n  }\n  paired.push({\n    json: { ...src, _pdf_ok: true },\n    binary: {\n      scorecard_pdf: {\n        ...pdfBin,\n        mimeType: pdfBin.mimeType || 'application/pdf',\n        fileName: src.pdf_filename\n      }\n    },\n    pairedItem: { item: idx }\n  });\n}\nreturn paired;"
+      },
+      "id": "wf5-pair-pdf",
+      "name": "Pair Gotenberg PDF with Student Metadata",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1460, 140]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const paired = $('Pair Gotenberg PDF with Student Metadata').all();\nconst ok = paired.filter((i) => i.json && i.json._pdf_ok === true);\nreturn [{\n  json: {\n    has_pdf_ok: ok.length > 0,\n    pdf_ok_count: ok.length\n  }\n}];"
+      },
+      "id": "wf5-check-pdf-ok",
+      "name": "Check Gotenberg PDF Results",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1680, 140]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.has_pdf_ok }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "wf5-pdf-ok-if",
+      "name": "Any PDF Generated?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [1900, 140]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const paired = $('Pair Gotenberg PDF with Student Metadata').all();\nreturn paired.filter((i) => i.json && i.json._pdf_ok === true).map((i, idx) => ({\n  json: i.json,\n  binary: i.binary,\n  pairedItem: { item: idx }\n}));"
+      },
+      "id": "wf5-expand-pdf-ok",
+      "name": "Expand Verified PDFs",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2120, 80]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH upd AS (\n  UPDATE phase2_exam_results\n  SET pdf_generated = TRUE, updated_at = NOW()\n  WHERE test_id = $1 AND ia_number = $2 AND is_absent = FALSE\n  RETURNING id, test_id, ia_number, pdf_generated\n)\nSELECT\n  (upd.id IS NOT NULL) AS db_updated,\n  upd.id AS db_id,\n  driver.req_test_id AS test_id,\n  driver.req_ia_number AS ia_number,\n  COALESCE(upd.pdf_generated, FALSE) AS pdf_generated\nFROM (SELECT $1::text AS req_test_id, $2::text AS req_ia_number) AS driver\nLEFT JOIN upd ON TRUE;",
+        "options": {
+          "queryReplacement": "={{ [$json.test_id, $json.ia_number] }}"
+        }
+      },
+      "id": "wf5-mark-pdf",
+      "name": "Mark PDF Generated in Postgres",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2340, 80],
+      "continueOnFail": true,
+      "alwaysOutputData": true,
+      "credentials": {
+        "postgres": {
+          "id": "POSTGRES_PHASE2_CREDENTIAL",
+          "name": "Intellekt Testing Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const pdfItems = $('Expand Verified PDFs').all();\nconst dbOut = $input.all();\nconst redact = (msg) => String(msg || 'Database update failed')\n  .replace(/postgres(?:ql)?:\\/\\/[^\\s'\"]+/gi, '[REDACTED_DB_URL]')\n  .slice(0, 500);\n\nconst byKey = new Map();\npdfItems.forEach((item, idx) => {\n  const k = `${item.json.test_id}::${item.json.ia_number}`;\n  byKey.set(k, { item, idx });\n});\n\nconst results = [];\nfor (let i = 0; i < dbOut.length; i++) {\n  const out = dbOut[i] || {};\n  const row = out.json || {};\n  const p = Array.isArray(out.pairedItem) ? out.pairedItem[0] : out.pairedItem;\n  const pairedIdx = p && Number.isInteger(p.item) && p.item >= 0 && p.item < pdfItems.length ? p.item : i;\n  const keyMatch = row.test_id && row.ia_number ? byKey.get(`${row.test_id}::${row.ia_number}`) : null;\n  const srcItem = keyMatch ? keyMatch.item : pdfItems[pairedIdx];\n  if (!srcItem) {\n    throw new Error(`Unable to pair Postgres result index ${i} with PDF item`);\n  }\n  const src = srcItem.json;\n  if (row.error) {\n    results.push({\n      json: {\n        ...src,\n        _ready_for_wf6: false,\n        pdf_generated: false,\n        _stage: 'postgres_update',\n        error: redact(row.error.message || row.error)\n      }\n    });\n    continue;\n  }\n  if (row.db_updated !== true || row.pdf_generated !== true) {\n    results.push({\n      json: {\n        ...src,\n        _ready_for_wf6: false,\n        pdf_generated: false,\n        _stage: 'postgres_update',\n        error: `No matching non-absent exam record updated for test_id=${src.test_id}, ia_number=${src.ia_number}`\n      }\n    });\n    continue;\n  }\n  const pdfBin = srcItem.binary && srcItem.binary.scorecard_pdf;\n  if (!pdfBin || !pdfBin.data) {\n    results.push({\n      json: {\n        ...src,\n        _ready_for_wf6: false,\n        pdf_generated: false,\n        _stage: 'binary_check',\n        error: 'Missing scorecard_pdf binary when preparing WF6 dispatch'\n      }\n    });\n    continue;\n  }\n  results.push({\n    json: {\n      ...src,\n      exam_result_id: row.db_id ?? src.id ?? null,\n      pdf_generated: true,\n      _ready_for_wf6: true\n    },\n    binary: {\n      scorecard_pdf: pdfBin\n    }\n  });\n}\nreturn results;"
+      },
+      "id": "wf5-reattach-pdf",
+      "name": "Reattach PDF Binary & Verify DB Update",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2560, 80]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const verified = $('Reattach PDF Binary & Verify DB Update').all();\nconst ready = verified.filter((i) => i.json && i.json._ready_for_wf6 === true);\nreturn [{\n  json: {\n    has_ready_for_wf6: ready.length > 0,\n    ready_count: ready.length\n  }\n}];"
+      },
+      "id": "wf5-check-db-ok",
+      "name": "Check Postgres Update Results",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2780, 80]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.has_ready_for_wf6 }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "wf5-db-ok-if",
+      "name": "Any Verified DB Records?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [3000, 80]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const verified = $('Reattach PDF Binary & Verify DB Update').all();\nreturn verified\n  .filter((i) => i.json && i.json._ready_for_wf6 === true)\n  .map((i, idx) => ({\n    json: {\n      ...i.json,\n      _wf6_handoff_index: idx\n    },\n    binary: {\n      scorecard_pdf: i.binary.scorecard_pdf\n    }\n  }));"
+      },
+      "id": "wf5-expand-for-wf6",
+      "name": "Expand Ready Payloads for WF6",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [3220, 40]
+    },
+    {
+      "parameters": {
+        "mode": "each",
+        "workflowId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "Phase 2 - WF6 WhatsApp Scorecard Dispatch"
+        },
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      },
+      "id": "wf5-call-wf6",
+      "name": "Trigger WF6 Scorecard Dispatch",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.1,
+      "position": [3440, 40],
+      "continueOnFail": true,
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const safeReadAll = (nodeName) => {\n  try {\n    return $(nodeName).all();\n  } catch (_) {\n    return [];\n  }\n};\nconst redact = (msg) => String(msg || 'Unknown error')\n  .replace(/postgres(?:ql)?:\\/\\/[^\\s'\"]+/gi, '[REDACTED_DB_URL]')\n  .slice(0, 500);\n\nconst classify = $('Classify & Filter Eligible Students').first().json;\nconst outcomes = [];\n\nfor (const s of classify.skipped_absent || []) {\n  outcomes.push(s);\n}\nfor (const inv of classify.invalid_records || []) {\n  outcomes.push(inv);\n}\n\nconst renderFailed = safeReadAll('Render Branded Scorecard HTML').filter((i) => i.json && i.json._render_ok === false);\nfor (const rf of renderFailed) {\n  outcomes.push({\n    ia_number: rf.json.ia_number,\n    test_id: rf.json.test_id,\n    outcome: 'RENDER_FAILED',\n    pdf_generated: false,\n    sent_to_wf6: false,\n    error: rf.json.error\n  });\n}\n\nconst gotenbergFailed = safeReadAll('Pair Gotenberg PDF with Student Metadata').filter((i) => i.json && i.json._pdf_ok === false);\nfor (const gf of gotenbergFailed) {\n  outcomes.push({\n    ia_number: gf.json.ia_number,\n    test_id: gf.json.test_id,\n    outcome: 'GOTENBERG_FAILED',\n    pdf_generated: false,\n    sent_to_wf6: false,\n    error: gf.json.error\n  });\n}\n\nconst dbFailed = safeReadAll('Reattach PDF Binary & Verify DB Update').filter((i) => i.json && i.json._ready_for_wf6 === false);\nfor (const df of dbFailed) {\n  outcomes.push({\n    ia_number: df.json.ia_number,\n    test_id: df.json.test_id,\n    outcome: 'DB_UPDATE_FAILED',\n    pdf_generated: false,\n    sent_to_wf6: false,\n    error: df.json.error\n  });\n}\n\nconst wf6Inputs = safeReadAll('Expand Ready Payloads for WF6');\nif (wf6Inputs.length > 0) {\n  const wf6Out = safeReadAll('Trigger WF6 Scorecard Dispatch');\n  const errByIdx = new Map();\n  for (let j = 0; j < wf6Out.length; j++) {\n    const out = wf6Out[j] || {};\n    const row = out.json || {};\n    if (row.error) {\n      const p = Array.isArray(out.pairedItem) ? out.pairedItem[0] : out.pairedItem;\n      const idx = p && Number.isInteger(p.item) && p.item >= 0 && p.item < wf6Inputs.length\n        ? p.item\n        : (row.ia_number ? wf6Inputs.findIndex((x) => x.json.ia_number === row.ia_number && (!row.test_id || x.json.test_id === row.test_id)) : j);\n      if (idx >= 0 && idx < wf6Inputs.length) {\n        errByIdx.set(idx, redact(row.error.message || row.error));\n      }\n    }\n  }\n  for (let idx = 0; idx < wf6Inputs.length; idx++) {\n    const src = wf6Inputs[idx].json;\n    const errMsg = errByIdx.get(idx);\n    if (errMsg) {\n      outcomes.push({\n        ia_number: src.ia_number,\n        test_id: src.test_id,\n        pdf_filename: src.pdf_filename,\n        outcome: 'WF6_DISPATCH_FAILED',\n        pdf_generated: true,\n        sent_to_wf6: false,\n        error: errMsg\n      });\n    } else {\n      outcomes.push({\n        ia_number: src.ia_number,\n        test_id: src.test_id,\n        pdf_filename: src.pdf_filename,\n        outcome: 'SENT_TO_WF6',\n        pdf_generated: true,\n        sent_to_wf6: true\n      });\n    }\n  }\n}\n\nif (outcomes.length === 0) {\n  return [{\n    json: {\n      outcome: 'NO_ELIGIBLE_RECORDS',\n      pdf_generated: false,\n      sent_to_wf6: false\n    }\n  }];\n}\n\nreturn outcomes.map((o) => ({ json: o }));"
+      },
+      "id": "wf5-final-outcomes",
+      "name": "Collect WF5 Outcomes",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [3680, 220]
+    }
+  ],
+  "connections": {
+    "Execute Workflow Trigger": {
+      "main": [[{ "node": "Classify & Filter Eligible Students", "type": "main", "index": 0 }]]
+    },
+    "Classify & Filter Eligible Students": {
+      "main": [[{ "node": "Has Eligible Present Students?", "type": "main", "index": 0 }]]
+    },
+    "Has Eligible Present Students?": {
+      "main": [
+        [{ "node": "Render Branded Scorecard HTML", "type": "main", "index": 0 }],
+        [{ "node": "Collect WF5 Outcomes", "type": "main", "index": 0 }]
+      ]
+    },
+    "Render Branded Scorecard HTML": {
+      "main": [[{ "node": "HTML Rendered Successfully?", "type": "main", "index": 0 }]]
+    },
+    "HTML Rendered Successfully?": {
+      "main": [
+        [{ "node": "Convert HTML to PDF (Gotenberg)", "type": "main", "index": 0 }],
+        [{ "node": "Collect WF5 Outcomes", "type": "main", "index": 0 }]
+      ]
+    },
+    "Convert HTML to PDF (Gotenberg)": {
+      "main": [[{ "node": "Pair Gotenberg PDF with Student Metadata", "type": "main", "index": 0 }]]
+    },
+    "Pair Gotenberg PDF with Student Metadata": {
+      "main": [[{ "node": "Check Gotenberg PDF Results", "type": "main", "index": 0 }]]
+    },
+    "Check Gotenberg PDF Results": {
+      "main": [[{ "node": "Any PDF Generated?", "type": "main", "index": 0 }]]
+    },
+    "Any PDF Generated?": {
+      "main": [
+        [{ "node": "Expand Verified PDFs", "type": "main", "index": 0 }],
+        [{ "node": "Collect WF5 Outcomes", "type": "main", "index": 0 }]
+      ]
+    },
+    "Expand Verified PDFs": {
+      "main": [[{ "node": "Mark PDF Generated in Postgres", "type": "main", "index": 0 }]]
+    },
+    "Mark PDF Generated in Postgres": {
+      "main": [[{ "node": "Reattach PDF Binary & Verify DB Update", "type": "main", "index": 0 }]]
+    },
+    "Reattach PDF Binary & Verify DB Update": {
+      "main": [[{ "node": "Check Postgres Update Results", "type": "main", "index": 0 }]]
+    },
+    "Check Postgres Update Results": {
+      "main": [[{ "node": "Any Verified DB Records?", "type": "main", "index": 0 }]]
+    },
+    "Any Verified DB Records?": {
+      "main": [
+        [{ "node": "Expand Ready Payloads for WF6", "type": "main", "index": 0 }],
+        [{ "node": "Collect WF5 Outcomes", "type": "main", "index": 0 }]
+      ]
+    },
+    "Expand Ready Payloads for WF6": {
+      "main": [[{ "node": "Trigger WF6 Scorecard Dispatch", "type": "main", "index": 0 }]]
+    },
+    "Trigger WF6 Scorecard Dispatch": {
+      "main": [[{ "node": "Collect WF5 Outcomes", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "errorWorkflow": "WF8_ERROR_HANDLING_MONITORING"
+  }
+}

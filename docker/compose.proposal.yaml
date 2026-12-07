@@ -1,0 +1,74 @@
+# ============================================================================
+# PROPOSED Docker Compose Consolidation (DO NOT DEPLOY WITHOUT APPROVAL)
+# Exact final file location upon approval: D:\Intellekt-Docker\compose.yaml
+# Corresponding .env location upon approval: D:\Intellekt-Docker\.env
+#
+# Relative path verification (resolved from D:\Intellekt-Docker\):
+#   ./Phase2/templates  -> D:\Intellekt-Docker\Phase2\templates  (ro mount)
+#   ./Phase2/config     -> D:\Intellekt-Docker\Phase2\config     (ro mount)
+#
+# Preserves existing running container state:
+#   - Image:         docker.n8n.io/n8nio/n8n:3.4.4
+#   - Image ID:      sha256:7281f487a2a31e0ecc9cb475f99893da3ec02340901d10bc2479b03ee0a4bf29
+#   - External Vol:  n8n-docker_n8n_data -> /home/node/.n8n
+# ============================================================================
+
+services:
+  n8n:
+    image: docker.n8n.io/n8nio/n8n:3.4.4
+    container_name: n8n
+    restart: unless-stopped
+    ports:
+      - "5678:5678"
+    environment:
+      - GENERIC_TIMEZONE=${GENERIC_TIMEZONE:-Asia/Kolkata}
+      - TZ=${TZ:-Asia/Kolkata}
+      - N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS=true
+      - N8N_RUNNERS_ENABLED=true
+      - PHASE2_WEBHOOK_SECRET=${PHASE2_WEBHOOK_SECRET}
+      - GOTENBERG_URL=http://gotenberg:3000
+      - WHATSAPP_DRY_RUN=${WHATSAPP_DRY_RUN:-true}
+      - WHATSAPP_PROVIDER=${WHATSAPP_PROVIDER:-dry_run}
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - ./Phase2/templates:/data/phase2/templates:ro
+      - ./Phase2/config:/data/phase2/config:ro
+    networks:
+      - intellekt_net
+    depends_on:
+      - gotenberg
+
+  gotenberg:
+    image: gotenberg/gotenberg:8
+    container_name: intellekt-gotenberg
+    restart: unless-stopped
+    # Internal-only PDF rendering service (port 3000 not exposed to host unless debugging)
+    networks:
+      - intellekt_net
+
+  # Optional isolated WhatsApp gateway profile (start only after explicit approval):
+  # docker compose --profile whatsapp up -d
+  waha:
+    image: devlikeapro/waha:latest
+    container_name: intellekt-waha
+    profiles: ["whatsapp"]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      - WHATSAPP_DEFAULT_ENGINE=GOWS
+      - WAHA_API_KEY=${WAHA_API_KEY}
+    volumes:
+      - waha_sessions:/app/.sessions
+    networks:
+      - intellekt_net
+
+volumes:
+  n8n_data:
+    external: true
+    name: n8n-docker_n8n_data
+  waha_sessions:
+
+networks:
+  intellekt_net:
+    driver: bridge
