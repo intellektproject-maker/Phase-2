@@ -4989,7 +4989,7 @@ runTest('WF5 PDF scorecard generation processes multi-student batches, reassocia
     // Offline test double: replace n8n's async binary helper with the fixture's base64 data.
     const source = byId[nodeId].parameters.jsCode.replace(
       "await this.helpers.getBinaryDataBuffer(i, 'scorecard_pdf')",
-      "Buffer.from(gotenbergOut[i].binary.scorecard_pdf.data, 'base64')"
+      "Buffer.from($input.all()[i].binary.scorecard_pdf.data, 'base64')"
     );
     return new Function('$input', '$env', '$', 'require', source);
   };
@@ -5740,14 +5740,14 @@ runTest('WF6 WhatsApp scorecard dispatch preserves binaries, processes multi-stu
 
           // 9. WAHA send PDF (continueOnFail: true)
           const wahaOut = expLive.map((li, idx) => {
-            assert.ok(li.binary && li.binary.scorecard_pdf && li.binary.scorecard_pdf.data, 'Live send must retain binary.scorecard_pdf');
+            assert.ok(typeof li.json.pdf_base64 === 'string' && li.json.pdf_base64.length > 0, 'Live send must retain validated pdf_base64');
             const payload = {
               session: env.WAHA_SESSION || 'default',
               chatId: li.json.recipient_e164.replace('+', '') + '@c.us',
               file: {
-                mimetype: li.binary.scorecard_pdf.mimeType || 'application/pdf',
+                mimetype: 'application/pdf',
                 filename: li.json.pdf_filename,
-                data: li.binary.scorecard_pdf.data,
+                data: li.json.pdf_base64,
               },
               caption: `Intellekt Academy Scorecard - ${li.json.subject_name} (${li.json.test_id})`,
               meta: { ia_number: li.json.ia_number, test_id: li.json.test_id, role: li.json.recipient_role },
@@ -5955,7 +5955,7 @@ runTest('WF6 WhatsApp scorecard dispatch preserves binaries, processes multi-stu
   });
   assert.strictEqual(resPartialConflict.wahaCalls.length, 1, 'Only newly reserved IA9902 student sends');
   assert.strictEqual(resPartialConflict.wahaCalls[0].chatId, '919000000104@c.us');
-  assert.strictEqual(Buffer.from(resPartialConflict.wahaCalls[0].file.data, 'base64').toString('utf8'), 'PDF::IA9902');
+  assert.strictEqual(Buffer.from(resPartialConflict.wahaCalls[0].file.data, 'base64').toString('utf8'), '%PDF-PDF::IA9902');
   assert.strictEqual(resPartialConflict.summary.duplicate_skipped, 3);
   assert.strictEqual(resPartialConflict.summary.sent, 1);
 
