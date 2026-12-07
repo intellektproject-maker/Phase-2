@@ -11,7 +11,10 @@
       "name": "Workflow Documentation",
       "type": "n8n-nodes-base.stickyNote",
       "typeVersion": 1,
-      "position": [140, 40]
+      "position": [
+        140,
+        40
+      ]
     },
     {
       "parameters": {},
@@ -19,7 +22,10 @@
       "name": "Execute Workflow Trigger",
       "type": "n8n-nodes-base.executeWorkflowTrigger",
       "typeVersion": 1.1,
-      "position": [140, 320]
+      "position": [
+        140,
+        320
+      ]
     },
     {
       "parameters": {
@@ -33,7 +39,10 @@
       "name": "Check Approved Leave & Parent Contact",
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.5,
-      "position": [380, 320],
+      "position": [
+        380,
+        320
+      ],
       "credentials": {
         "postgres": {
           "id": "POSTGRES_PHASE2_CREDENTIAL",
@@ -50,7 +59,10 @@
       "name": "Normalize Phone & Build Idempotent Payload",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [620, 320]
+      "position": [
+        620,
+        320
+      ]
     },
     {
       "parameters": {
@@ -81,7 +93,10 @@
       "name": "Any Eligible Unexcused Absentees?",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
-      "position": [840, 320]
+      "position": [
+        840,
+        320
+      ]
     },
     {
       "parameters": {
@@ -92,7 +107,10 @@
       "name": "Expand Eligible Absentees",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [1040, 260]
+      "position": [
+        1040,
+        260
+      ]
     },
     {
       "parameters": {
@@ -106,7 +124,10 @@
       "name": "Reserve Idempotent WhatsApp Dispatch",
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.5,
-      "position": [1240, 260],
+      "position": [
+        1240,
+        260
+      ],
       "credentials": {
         "postgres": {
           "id": "POSTGRES_PHASE2_CREDENTIAL",
@@ -123,7 +144,10 @@
       "name": "Filter Newly Reserved Dispatch",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [1440, 260]
+      "position": [
+        1440,
+        260
+      ]
     },
     {
       "parameters": {
@@ -154,7 +178,10 @@
       "name": "Any Newly Reserved Dispatch?",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
-      "position": [1640, 260]
+      "position": [
+        1640,
+        260
+      ]
     },
     {
       "parameters": {
@@ -165,7 +192,10 @@
       "name": "Expand Newly Reserved",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [1840, 200]
+      "position": [
+        1840,
+        200
+      ]
     },
     {
       "parameters": {
@@ -196,7 +226,10 @@
       "name": "Live Send Enabled (Not Dry Run)?",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
-      "position": [2040, 200]
+      "position": [
+        2040,
+        200
+      ]
     },
     {
       "parameters": {
@@ -220,7 +253,10 @@
       "name": "WhatsApp Adapter Send Text",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [2240, 120],
+      "position": [
+        2240,
+        120
+      ],
       "retryOnFail": false,
       "continueOnFail": true
     },
@@ -233,7 +269,10 @@
       "name": "Pair Gateway Delivery Result",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [2340, 120]
+      "position": [
+        2340,
+        120
+      ]
     },
     {
       "parameters": {
@@ -247,7 +286,10 @@
       "name": "Record Gateway Dispatch Result",
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.5,
-      "position": [2540, 120],
+      "position": [
+        2540,
+        120
+      ],
       "continueOnFail": true,
       "alwaysOutputData": true,
       "credentials": {
@@ -269,7 +311,10 @@
       "name": "Update Parent_Alert_Sent Flag",
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.5,
-      "position": [2740, 120],
+      "position": [
+        2740,
+        120
+      ],
       "continueOnFail": true,
       "alwaysOutputData": true,
       "credentials": {
@@ -282,7 +327,7 @@
     {
       "parameters": {
         "operation": "executeQuery",
-        "query": "UPDATE phase2_attendance_log SET parent_alert_sent = FALSE, updated_at = NOW() WHERE attendance_id = $1\nRETURNING attendance_id, ia_number, parent_alert_sent;",
+        "query": "SELECT attendance_id, ia_number, parent_alert_sent FROM phase2_attendance_log WHERE attendance_id = $1;",
         "options": {
           "queryReplacement": "={{ [$json.attendance_id] }}"
         }
@@ -291,7 +336,10 @@
       "name": "Update Parent_Alert_Sent Flag (Dry Run)",
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.5,
-      "position": [2440, 280],
+      "position": [
+        2440,
+        280
+      ],
       "credentials": {
         "postgres": {
           "id": "POSTGRES_PHASE2_CREDENTIAL",
@@ -308,7 +356,10 @@
       "name": "Check Reconciliation Needed",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [2740, 280]
+      "position": [
+        2740,
+        280
+      ]
     },
     {
       "parameters": {
@@ -339,7 +390,10 @@
       "name": "Any Attendance Flag Reconciliation Needed?",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
-      "position": [2940, 280]
+      "position": [
+        2940,
+        280
+      ]
     },
     {
       "parameters": {
@@ -350,7 +404,10 @@
       "name": "Expand Reconciliation Items",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [3140, 200]
+      "position": [
+        3140,
+        200
+      ]
     },
     {
       "parameters": {
@@ -364,7 +421,10 @@
       "name": "Reconcile Attendance Alert Flag",
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.5,
-      "position": [3340, 200],
+      "position": [
+        3340,
+        200
+      ],
       "continueOnFail": true,
       "alwaysOutputData": true,
       "credentials": {
@@ -383,78 +443,249 @@
       "name": "Summarize WF2 Outcomes",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [3540, 280]
+      "position": [
+        3540,
+        280
+      ]
     }
   ],
   "connections": {
     "Execute Workflow Trigger": {
-      "main": [[{ "node": "Check Approved Leave & Parent Contact", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Check Approved Leave & Parent Contact",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Check Approved Leave & Parent Contact": {
-      "main": [[{ "node": "Normalize Phone & Build Idempotent Payload", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Normalize Phone & Build Idempotent Payload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Normalize Phone & Build Idempotent Payload": {
-      "main": [[{ "node": "Any Eligible Unexcused Absentees?", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Any Eligible Unexcused Absentees?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Any Eligible Unexcused Absentees?": {
       "main": [
-        [{ "node": "Expand Eligible Absentees", "type": "main", "index": 0 }],
-        [{ "node": "Summarize WF2 Outcomes", "type": "main", "index": 0 }]
+        [
+          {
+            "node": "Expand Eligible Absentees",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Summarize WF2 Outcomes",
+            "type": "main",
+            "index": 0
+          }
+        ]
       ]
     },
     "Expand Eligible Absentees": {
-      "main": [[{ "node": "Reserve Idempotent WhatsApp Dispatch", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Reserve Idempotent WhatsApp Dispatch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Reserve Idempotent WhatsApp Dispatch": {
-      "main": [[{ "node": "Filter Newly Reserved Dispatch", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Filter Newly Reserved Dispatch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Filter Newly Reserved Dispatch": {
-      "main": [[{ "node": "Any Newly Reserved Dispatch?", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Any Newly Reserved Dispatch?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Any Newly Reserved Dispatch?": {
       "main": [
-        [{ "node": "Expand Newly Reserved", "type": "main", "index": 0 }],
-        [{ "node": "Check Reconciliation Needed", "type": "main", "index": 0 }]
+        [
+          {
+            "node": "Expand Newly Reserved",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Check Reconciliation Needed",
+            "type": "main",
+            "index": 0
+          }
+        ]
       ]
     },
     "Expand Newly Reserved": {
-      "main": [[{ "node": "Live Send Enabled (Not Dry Run)?", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Live Send Enabled (Not Dry Run)?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Live Send Enabled (Not Dry Run)?": {
       "main": [
-        [{ "node": "WhatsApp Adapter Send Text", "type": "main", "index": 0 }],
-        [{ "node": "Update Parent_Alert_Sent Flag (Dry Run)", "type": "main", "index": 0 }]
+        [
+          {
+            "node": "WhatsApp Adapter Send Text",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Update Parent_Alert_Sent Flag (Dry Run)",
+            "type": "main",
+            "index": 0
+          }
+        ]
       ]
     },
     "WhatsApp Adapter Send Text": {
-      "main": [[{ "node": "Pair Gateway Delivery Result", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Pair Gateway Delivery Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Pair Gateway Delivery Result": {
-      "main": [[{ "node": "Record Gateway Dispatch Result", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Record Gateway Dispatch Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Record Gateway Dispatch Result": {
-      "main": [[{ "node": "Update Parent_Alert_Sent Flag", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Update Parent_Alert_Sent Flag",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Update Parent_Alert_Sent Flag": {
-      "main": [[{ "node": "Check Reconciliation Needed", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Check Reconciliation Needed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Update Parent_Alert_Sent Flag (Dry Run)": {
-      "main": [[{ "node": "Check Reconciliation Needed", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Check Reconciliation Needed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Check Reconciliation Needed": {
-      "main": [[{ "node": "Any Attendance Flag Reconciliation Needed?", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Any Attendance Flag Reconciliation Needed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Any Attendance Flag Reconciliation Needed?": {
       "main": [
-        [{ "node": "Expand Reconciliation Items", "type": "main", "index": 0 }],
-        [{ "node": "Summarize WF2 Outcomes", "type": "main", "index": 0 }]
+        [
+          {
+            "node": "Expand Reconciliation Items",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Summarize WF2 Outcomes",
+            "type": "main",
+            "index": 0
+          }
+        ]
       ]
     },
     "Expand Reconciliation Items": {
-      "main": [[{ "node": "Reconcile Attendance Alert Flag", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Reconcile Attendance Alert Flag",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Reconcile Attendance Alert Flag": {
-      "main": [[{ "node": "Summarize WF2 Outcomes", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Summarize WF2 Outcomes",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     }
   },
   "settings": {
