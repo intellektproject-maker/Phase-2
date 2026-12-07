@@ -5015,7 +5015,7 @@ runTest('WF5 PDF scorecard generation processes multi-student batches, reassocia
       };
     },
     dbErrorFor = () => null,
-    wf6Handler = (singleItem) => ({ dispatched: true, ia_number: singleItem.json.ia_number }),
+    wf6Handler = (singleItem) => ({ outcomes: [{ ia_number: singleItem.json.ia_number, test_id: singleItem.json.test_id, recipient_role: 'student', outcome: 'SENT', sent: true }] }),
   }) => {
     const state = {
       'Classify & Filter Eligible Students': [],
@@ -5402,7 +5402,7 @@ runTest('WF5 PDF scorecard generation processes multi-student batches, reassocia
       if (singleItem.json.ia_number === 'IA9801') {
         throw new Error('WF6 WAHA dispatch failed');
       }
-      return { dispatched: true, ia_number: singleItem.json.ia_number };
+      return { outcomes: [{ ia_number: singleItem.json.ia_number, test_id: singleItem.json.test_id, recipient_role: 'student', outcome: 'SENT', sent: true }] };
     },
   });
   assert.strictEqual(resWf6Partial.wf6Calls.length, 2);
