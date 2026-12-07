@@ -40,13 +40,27 @@
     {
       "parameters": {
         "conditions": {
-          "boolean": [
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
             {
-              "value1": "={{ $json._authorized }}",
-              "value2": true
+              "id": "wf1-sess-auth-if-cond-1",
+              "leftValue": "={{ $json._authorized }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
             }
-          ]
-        }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
       },
       "id": "wf1-sess-auth-if",
       "name": "Session Request Authorized?",
@@ -115,13 +129,27 @@
     {
       "parameters": {
         "conditions": {
-          "boolean": [
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
             {
-              "value1": "={{ $json._authorized }}",
-              "value2": true
+              "id": "wf1-auth-if-cond-1",
+              "leftValue": "={{ $json._authorized }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
             }
-          ]
-        }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
       },
       "id": "wf1-auth-if",
       "name": "Is Authorized?",
@@ -156,13 +184,27 @@
     {
       "parameters": {
         "conditions": {
-          "boolean": [
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
             {
-              "value1": "={{ $json._request_valid }}",
-              "value2": true
+              "id": "wf1-valid-if-cond-1",
+              "leftValue": "={{ $json._request_valid }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
             }
-          ]
-        }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
       },
       "id": "wf1-valid-if",
       "name": "Is Payload Valid?",
@@ -204,13 +246,27 @@
     {
       "parameters": {
         "conditions": {
-          "boolean": [
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
             {
-              "value1": "={{ $json.has_inserted }}",
-              "value2": true
+              "id": "wf1-has-inserted-if-cond-1",
+              "leftValue": "={{ $json.has_inserted }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
             }
-          ]
-        }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
       },
       "id": "wf1-has-inserted-if",
       "name": "Has Inserted Records?",
@@ -335,13 +391,27 @@
     {
       "parameters": {
         "conditions": {
-          "boolean": [
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
             {
-              "value1": "={{ $json.has_absent }}",
-              "value2": true
+              "id": "wf1-absent-if-cond-1",
+              "leftValue": "={{ $json.has_absent }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
             }
-          ]
-        }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
       },
       "id": "wf1-absent-if",
       "name": "Any Unexcused Absent?",
@@ -390,13 +460,27 @@
     {
       "parameters": {
         "conditions": {
-          "boolean": [
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
             {
-              "value1": "={{ $json._http_status === 400 }}",
-              "value2": true
+              "id": "wf1-is-400-if-cond-1",
+              "leftValue": "={{ $json._http_status === 400 }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
             }
-          ]
-        }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
       },
       "id": "wf1-is-400-if",
       "name": "Is Validation Failure (400)?",

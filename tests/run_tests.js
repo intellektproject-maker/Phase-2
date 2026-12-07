@@ -1839,7 +1839,7 @@ runTest('WF3 JSON & offline simulation handle SQL params, dedup, leave EXISTS, b
   assert.ok(computeSql.includes('POLICY_FALLBACK_WARNING'));
 
   // 10b. Numeric ID handling on wf3-new-alert-if
-  const newAlertExpr = nodesById['wf3-new-alert-if'].parameters.conditions.boolean[0].value1
+  const newAlertExpr = nodesById['wf3-new-alert-if'].parameters.conditions.conditions[0].leftValue
     .replace(/^=\{\{\s*/, '')
     .replace(/\s*\}\}$/, '');
   const evalNewAlert = new Function('$json', `return Boolean(${newAlertExpr});`);
@@ -2904,7 +2904,7 @@ runTest('WF1 redesigned pipeline handles writable CTE outcomes, single aggregate
     // Aggregate & Respond
     const aggOut = runAggregate(wrapInput([{}]), env, makeDollar());
     snap.set('Aggregate Webhook Response', aggOut);
-    const is400 = evalExpr(nodesById['wf1-is-400-if'].parameters.conditions.boolean[0].value1, { $json: aggOut[0].json });
+    const is400 = evalExpr(nodesById['wf1-is-400-if'].parameters.conditions.conditions[0].leftValue, { $json: aggOut[0].json });
     responses.push({ code: is400 ? 400 : 200, body: aggOut[0].json.body });
     return { responses, sideEffectCalls };
   };
@@ -3168,7 +3168,7 @@ runTest('WF2 absentee notification processes multi-student batches, checks appro
     const prepOut = runPrep(wrap(fetched), env, makeDollar());
     snap.set('Normalize Phone & Build Idempotent Payload', prepOut);
 
-    if (evalExpr(nodesById['wf2-leave-if'].parameters.conditions.boolean[0].value1, { $json: prepOut[0].json })) {
+    if (evalExpr(nodesById['wf2-leave-if'].parameters.conditions.conditions[0].leftValue, { $json: prepOut[0].json })) {
       const eligOut = runExpElig(wrap(prepOut), env, makeDollar());
       snap.set('Expand Eligible Absentees', eligOut);
 
@@ -3227,11 +3227,11 @@ runTest('WF2 absentee notification processes multi-student batches, checks appro
       const filterOut = runFilterRes(wrap(resOut), env, makeDollar());
       snap.set('Filter Newly Reserved Dispatch', filterOut);
 
-      if (evalExpr(nodesById['wf2-new-dispatch-if'].parameters.conditions.boolean[0].value1, { $json: filterOut[0].json })) {
+      if (evalExpr(nodesById['wf2-new-dispatch-if'].parameters.conditions.conditions[0].leftValue, { $json: filterOut[0].json })) {
         const expRes = runExpRes(wrap(filterOut), env, makeDollar());
         snap.set('Expand Newly Reserved', expRes);
 
-        const isLive = evalExpr(nodesById['wf2-dryrun-if'].parameters.conditions.boolean[0].value1, { $json: expRes[0].json });
+        const isLive = evalExpr(nodesById['wf2-dryrun-if'].parameters.conditions.conditions[0].leftValue, { $json: expRes[0].json });
         if (!isLive) {
           for (const item of expRes) {
             const logRow = dbState.attendanceLogs.find((l) => l.attendance_id === item.json.attendance_id);
@@ -5330,9 +5330,9 @@ runTest('WF7 re-test and remedial management enforces eligibility rules, idempot
     assert.deepStrictEqual(actualBranches, expectedBranches, `Branch mismatch on ${src}`);
   }
   assert.strictEqual(wf7.connections['Summarize WF7 Outcomes'], undefined, 'Summarize WF7 Outcomes must be terminal');
-  assert.strictEqual(byId['wf7-flag-if'].parameters.conditions.boolean[0].value1, '={{ $json.has_eligible }}');
-  assert.strictEqual(byId['wf7-has-reserve-if'].parameters.conditions.boolean[0].value1, '={{ $json.has_reserve }}');
-  assert.strictEqual(byId['wf7-live-if'].parameters.conditions.boolean[0].value1, '={{ $json.has_live_sends }}');
+  assert.strictEqual(byId['wf7-flag-if'].parameters.conditions.conditions[0].leftValue, '={{ $json.has_eligible }}');
+  assert.strictEqual(byId['wf7-has-reserve-if'].parameters.conditions.conditions[0].leftValue, '={{ $json.has_reserve }}');
+  assert.strictEqual(byId['wf7-live-if'].parameters.conditions.conditions[0].leftValue, '={{ $json.has_live_sends }}');
 
   const extractSqlPlaceholders = (sql) => {
     const nums = [...new Set((sql.match(/\$\d+/g) || []).map((t) => Number(t.slice(1))))].sort((a, b) => a - b);
@@ -6081,6 +6081,180 @@ runTest('WF7 re-test and remedial management enforces eligibility rules, idempot
       }),
     /WF8/
   );
+});
+
+// Stage 1 Regressions: IF v2.2 condition schemas, WF8 & core sanitization, and Post-Import Binding docs
+runTest('All 31 IF nodes across WF1-WF7 use n8n IfV2 (typeVersion 2.2) parameter schema without legacy conditions.boolean', () => {
+  const wfFiles = [
+    'wf1_attendance_submission.json',
+    'wf2_absentee_whatsapp_notifications.json',
+    'wf3_low_attendance_monitoring.json',
+    'wf4_sunday_exam_marks_processing.json',
+    'wf5_pdf_scorecard_generation.json',
+    'wf6_whatsapp_scorecard_dispatch.json',
+    'wf7_retest_and_remedial_management.json',
+  ];
+  const seenConditionIds = new Set();
+  let totalIfNodes = 0;
+
+  for (const file of wfFiles) {
+    const raw = fs.readFileSync(path.join(ROOT, 'workflows', file), 'utf8');
+    const wf = parseStrictJsonNoDups(raw, file);
+    for (const node of wf.nodes || []) {
+      if (node.type !== 'n8n-nodes-base.if') continue;
+      totalIfNodes += 1;
+      assert.strictEqual(node.typeVersion, 2.2, `${file}:${node.id} must have typeVersion 2.2`);
+      const params = node.parameters || {};
+      assert.deepStrictEqual(params.options, {}, `${file}:${node.id} missing top-level options: {}`);
+      const condRoot = params.conditions || {};
+      assert.strictEqual(condRoot.boolean, undefined, `${file}:${node.id} must not retain legacy conditions.boolean`);
+      assert.strictEqual(condRoot.combinator, 'and', `${file}:${node.id} combinator must be 'and'`);
+      assert.deepStrictEqual(
+        condRoot.options,
+        { caseSensitive: true, leftValue: '', typeValidation: 'strict', version: 2 },
+        `${file}:${node.id} invalid v2.2 conditions.options`
+      );
+      assert.ok(Array.isArray(condRoot.conditions) && condRoot.conditions.length === 1, `${file}:${node.id} must have 1 v2 condition`);
+      const rule = condRoot.conditions[0];
+      assert.ok(rule.id && !seenConditionIds.has(rule.id), `${file}:${node.id} condition id missing or duplicate`);
+      seenConditionIds.add(rule.id);
+      assert.ok(typeof rule.leftValue === 'string' && rule.leftValue.startsWith('={{ ') && rule.leftValue.endsWith(' }}'), `${file}:${node.id} invalid leftValue expression`);
+      assert.strictEqual(rule.rightValue, '', `${file}:${node.id} rightValue must be empty string for boolean singleValue`);
+      assert.deepStrictEqual(
+        rule.operator,
+        { type: 'boolean', operation: 'true', singleValue: true },
+        `${file}:${node.id} invalid boolean operator`
+      );
+    }
+  }
+  assert.strictEqual(totalIfNodes, 31, 'Expected exactly 31 IF nodes across WF1-WF7');
+});
+
+runTest('phase2_core.sanitizeTextAndContext redacts quoted/hyphenated secrets & Bearer/Basic auth while preserving ISO dates and IDs', () => {
+  const payload = {
+    message:
+      'HTTP 401 {"x-api-key":"waha-live-key-999","X-Webhook-Secret":"hook-secret-888","Authorization":"Basic dXNlcjpwYXNz"} & Bearer jwt.token.sig postgres://u:pw@host:5432/db x-api-key=qs_key123&student=IA9001 date=2026-12-06 att=20261206-10-CBSE-REG-MATHEMATICS-S1-IA9001 alt=20261206-10_CBSE_REG-MATHEMATICS-S1-IA9001 test=SUN-MATH-10CBSE-20261206 exec=1234567890 ts=1765012345678 phone=+919876543210 jid=919000000001@c.us fmt=90000-00003',
+    headers: {
+      'x-api-key': 'header-api-key',
+      'X-Webhook-Secret': 'header-hook-secret',
+      authorization: 'Basic dXNlcjpwYXNz',
+    },
+    exam_date: '2026-12-06',
+    attendance_id: '20261206-10-CBSE-REG-MATHEMATICS-S1-IA9001',
+    test_id: 'SUN-MATH-10CBSE-20261206',
+    execution_id: '1234567890',
+    parent_phone: '09000000004',
+  };
+
+  const clean = core.sanitizeTextAndContext(payload);
+  const serialized = JSON.stringify(clean);
+
+  assert.ok(!serialized.includes('waha-live-key-999'));
+  assert.ok(!serialized.includes('hook-secret-888'));
+  assert.ok(!serialized.includes('dXNlcjpwYXNz'));
+  assert.ok(!serialized.includes('jwt.token.sig'));
+  assert.ok(!serialized.includes('qs_key123'));
+  assert.ok(!serialized.includes('header-api-key'));
+  assert.ok(!serialized.includes('header-hook-secret'));
+  assert.ok(!serialized.includes('u:pw@host'));
+  assert.ok(!serialized.includes('9876543210'));
+  assert.ok(!serialized.includes('919000000001'));
+  assert.ok(!serialized.includes('90000-00003'));
+  assert.ok(!serialized.includes('09000000004'));
+
+  assert.strictEqual(clean.headers['x-api-key'], '[REDACTED]');
+  assert.strictEqual(clean.headers['X-Webhook-Secret'], '[REDACTED]');
+  assert.strictEqual(clean.headers.authorization, '[REDACTED]');
+  assert.strictEqual(clean.parent_phone, '******0004');
+
+  // ISO dates, attendance IDs, test IDs, and numeric IDs must NOT be corrupted
+  assert.strictEqual(clean.exam_date, '2026-12-06');
+  assert.strictEqual(clean.attendance_id, '20261206-10-CBSE-REG-MATHEMATICS-S1-IA9001');
+  assert.strictEqual(clean.test_id, 'SUN-MATH-10CBSE-20261206');
+  assert.strictEqual(clean.execution_id, '1234567890');
+  assert.ok(clean.message.includes('date=2026-12-06'));
+  assert.ok(clean.message.includes('att=20261206-10-CBSE-REG-MATHEMATICS-S1-IA9001'));
+  assert.ok(clean.message.includes('alt=20261206-10_CBSE_REG-MATHEMATICS-S1-IA9001'));
+  assert.ok(clean.message.includes('test=SUN-MATH-10CBSE-20261206'));
+  assert.ok(clean.message.includes('exec=1234567890'));
+  assert.ok(clean.message.includes('ts=1765012345678'));
+  assert.ok(clean.message.includes('phone=******3210'));
+  assert.ok(clean.message.includes('jid=******0001@c.us'));
+  assert.ok(clean.message.includes('fmt=******0003'));
+});
+
+runTest('WF8 wf8-sanitize Code node redacts quoted/hyphenated secrets & Bearer/Basic tokens while preserving dates and IDs', () => {
+  const raw = fs.readFileSync(path.join(ROOT, 'workflows', 'wf8_error_handling_monitoring.json'), 'utf8');
+  const wf8 = parseStrictJsonNoDups(raw, 'wf8_error_handling_monitoring.json');
+  const sanitizeNode = (wf8.nodes || []).find((n) => n.id === 'wf8-sanitize');
+  assert.ok(sanitizeNode && sanitizeNode.parameters && sanitizeNode.parameters.jsCode, 'Missing wf8-sanitize node');
+
+  const runWf8Sanitize = new Function(
+    '$input',
+    sanitizeNode.parameters.jsCode
+  );
+  const inputEvent = {
+    workflow: { id: 'wf8-test-caller', name: 'Phase 2 - WF4 Sunday Exam Marks Processing' },
+    execution: {
+      id: '1122334455',
+      lastNodeExecuted: 'WhatsApp Adapter Send PDF',
+      url: 'https://waha.local/api/sendFile?x-api-key=url-secret-123&session=default',
+      mode: 'webhook',
+      error: {
+        message:
+          'Request failed on 2026-12-06 for 20261206-10-CBSE-REG-MATHEMATICS-S1-IA9001 (test SUN-MATH-10CBSE-20261206, id=4567890123): {"x-api-key":"waha-key-1","X-Webhook-Secret":"wh-sec-2","Authorization":"Basic dXNlcjpwYXNz"} Authorization: Bearer secret.jwt.tok phone=+91 90000-00003',
+        description:
+          '{"headers":{"x-api-key":"desc-key","x-webhook-secret":"desc-hook","authorization":"Bearer desc.bearer"},"parent_phone":"+919876543210","exam_date":"2026-12-06","ts":"2026-12-06T10:30:05+05:30"}',
+      },
+    },
+  };
+
+  const out = runWf8Sanitize({ first: () => ({ json: inputEvent }) });
+  assert.strictEqual(out.length, 1);
+  const res = out[0].json;
+  const serialized = JSON.stringify(res);
+
+  assert.ok(!serialized.includes('url-secret-123'));
+  assert.ok(!serialized.includes('waha-key-1'));
+  assert.ok(!serialized.includes('wh-sec-2'));
+  assert.ok(!serialized.includes('dXNlcjpwYXNz'));
+  assert.ok(!serialized.includes('secret.jwt.tok'));
+  assert.ok(!serialized.includes('desc-key'));
+  assert.ok(!serialized.includes('desc-hook'));
+  assert.ok(!serialized.includes('desc.bearer'));
+  assert.ok(!serialized.includes('90000-00003'));
+  assert.ok(!serialized.includes('9876543210'));
+
+  assert.strictEqual(res.execution_id, '1122334455');
+  assert.ok(res.error_message.includes('2026-12-06'));
+  assert.ok(res.error_message.includes('20261206-10-CBSE-REG-MATHEMATICS-S1-IA9001'));
+  assert.ok(res.error_message.includes('SUN-MATH-10CBSE-20261206'));
+  assert.ok(res.error_message.includes('id=4567890123'));
+  assert.ok(res.error_message.includes('******0003'));
+  assert.ok(res.error_message.includes('Basic [REDACTED_TOKEN]'));
+  assert.ok(res.error_message.includes('Bearer [REDACTED_TOKEN]'));
+  assert.ok(res.sanitized_context.url.includes('x-api-key=[REDACTED]&session=default'));
+  assert.ok(res.sanitized_context.details.includes('"exam_date":"2026-12-06"'));
+  assert.ok(res.sanitized_context.details.includes('******3210'));
+});
+
+runTest('Post-import binding runbook documents WF1-WF7 Execute Workflow, WF8 errorWorkflow, Postgres, and Google Sheets bindings', () => {
+  const docPath = path.join(ROOT, 'docs', 'POST_IMPORT_BINDING.md');
+  assert.ok(fs.existsSync(docPath), 'docs/POST_IMPORT_BINDING.md must exist');
+  const doc = fs.readFileSync(docPath, 'utf8');
+  for (const requiredToken of [
+    'POSTGRES_PHASE2_CREDENTIAL',
+    'GOOGLE_SHEETS_CREDENTIAL',
+    'WF8_ERROR_HANDLING_MONITORING',
+    'wf1-call-wf2',
+    'wf1-call-wf3',
+    'wf4-call-wf5',
+    'wf4-call-wf7',
+    'wf5-call-wf6',
+    'intellekt-testing',
+  ]) {
+    assert.ok(doc.includes(requiredToken), `POST_IMPORT_BINDING.md missing ${requiredToken}`);
+  }
 });
 
 (async () => {

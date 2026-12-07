@@ -35,13 +35,27 @@
     {
       "parameters": {
         "conditions": {
-          "boolean": [
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
             {
-              "value1": "={{ $json.has_eligible }}",
-              "value2": true
+              "id": "wf5-has-eligible-if-cond-1",
+              "leftValue": "={{ $json.has_eligible }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
             }
-          ]
-        }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
       },
       "id": "wf5-has-eligible-if",
       "name": "Has Eligible Present Students?",
@@ -63,13 +77,27 @@
     {
       "parameters": {
         "conditions": {
-          "boolean": [
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
             {
-              "value1": "={{ $json._render_ok }}",
-              "value2": true
+              "id": "wf5-has-rendered-if-cond-1",
+              "leftValue": "={{ $json._render_ok }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
             }
-          ]
-        }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
       },
       "id": "wf5-has-rendered-if",
       "name": "HTML Rendered Successfully?",
@@ -136,13 +164,27 @@
     {
       "parameters": {
         "conditions": {
-          "boolean": [
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
             {
-              "value1": "={{ $json.has_pdf_ok }}",
-              "value2": true
+              "id": "wf5-pdf-ok-if-cond-1",
+              "leftValue": "={{ $json.has_pdf_ok }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
             }
-          ]
-        }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
       },
       "id": "wf5-pdf-ok-if",
       "name": "Any PDF Generated?",
@@ -208,13 +250,27 @@
     {
       "parameters": {
         "conditions": {
-          "boolean": [
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
             {
-              "value1": "={{ $json.has_ready_for_wf6 }}",
-              "value2": true
+              "id": "wf5-db-ok-if-cond-1",
+              "leftValue": "={{ $json.has_ready_for_wf6 }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
             }
-          ]
-        }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
       },
       "id": "wf5-db-ok-if",
       "name": "Any Verified DB Records?",

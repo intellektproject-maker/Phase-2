@@ -84,7 +84,7 @@ function normalizePhoneE164(rawPhone, defaultCountryCode = '91') {
 }
 
 function maskPhone(phone) {
-  const str = String(phone || '').trim();
+  const str = String(phone ?? '').trim();
   if (!str) return '[NO_PHONE]';
   const digits = str.replace(/\D/g, '');
   if (digits.length <= 4) return '****';
@@ -92,12 +92,35 @@ function maskPhone(phone) {
 }
 
 function sanitizeTextAndContext(input) {
-  const maskString = (text) =>
-    String(text)
+  const maskString = (text) => {
+    let out = String(text ?? '')
       .replace(/postgres(?:ql)?:\/\/[^\s'"]+/gi, '[REDACTED_DB_URL]')
-      .replace(/(Bearer\s+)[A-Za-z0-9\-._~+/]+=*/gi, '$1[REDACTED_TOKEN]')
-      .replace(/([A-Za-z0-9_]*(?:password|secret|token|api_key|apikey)[A-Za-z0-9_]*\s*[:=]\s*)[^\s,;]+/gi, '$1[REDACTED]')
-      .replace(/(\+?\d[\d\s-]{7,}\d)/g, (m) => maskPhone(m));
+      .replace(/(\b(?:Bearer|Basic)\s+)[A-Za-z0-9\-._~+/]+=*/gi, '$1[REDACTED_TOKEN]')
+      .replace(
+        /((?:["']?)[A-Za-z0-9_-]*(?:password|secret|token|api[_-]?key|webhook[_-]?secret|authorization)[A-Za-z0-9_-]*(?:["']?)\s*[:=]\s*)(["'])(?!(?:Bearer|Basic)\s+\[REDACTED_TOKEN\]|\[REDACTED\])[^"'\r\n]*\2/gi,
+        '$1$2[REDACTED]$2'
+      )
+      .replace(
+        /((?:["']?)[A-Za-z0-9_-]*(?:password|secret|token|api[_-]?key|webhook[_-]?secret|authorization)[A-Za-z0-9_-]*(?:["']?)\s*[:=]\s*)(?!["']|(?:Bearer|Basic)\s+\[REDACTED_TOKEN\]|\[REDACTED\])[^\s,;&'"}\]]+/gi,
+        '$1[REDACTED]'
+      );
+
+    out = out.replace(/(?<![A-Za-z0-9_.+-])\+\d[\d\s-]{8,17}\d(?![A-Za-z0-9_]|-[A-Za-z])/g, (m) => {
+      const d = m.replace(/\D/g, '');
+      return d.length >= 10 && d.length <= 15 ? maskPhone(d) : m;
+    });
+    out = out.replace(/(?<![A-Za-z0-9_-])(\d{10,15})(?=@(?:c\.us|s\.whatsapp\.net)\b)/gi, (m) => maskPhone(m));
+    out = out.replace(
+      /((?:["']?[A-Za-z0-9_-]*(?:phone|mobile|contact|whatsapp|tel|cell|sms)[A-Za-z0-9_-]*["']?\s*[:=]\s*["']?)|(?:\b(?:phone|mobile|contact|whatsapp)\s+(?:number\s+)?(?:is\s+)?))(\+?\d[\d\s-]{8,17}\d)/gi,
+      (full, prefix, num) => {
+        if (/^\d{4}-\d{2}-\d{2}$/.test(num.trim())) return full;
+        const d = num.replace(/\D/g, '');
+        return d.length >= 10 && d.length <= 15 ? `${prefix}${maskPhone(d)}` : full;
+      }
+    );
+    out = out.replace(/(?<![A-Za-z0-9_-])\d{5}[\s-]\d{5}(?![A-Za-z0-9_-])/g, (m) => maskPhone(m));
+    return out;
+  };
 
   const walk = (val) => {
     if (val === null || val === undefined) return val;
@@ -106,9 +129,9 @@ function sanitizeTextAndContext(input) {
     if (typeof val === 'object') {
       const out = {};
       for (const [k, v] of Object.entries(val)) {
-        if (/password|secret|token|api_key|apikey|authorization|database_url/i.test(k)) {
+        if (/password|secret|token|api[_-]?key|authorization|cookie|set-cookie|database[_-]?url/i.test(k)) {
           out[k] = '[REDACTED]';
-        } else if (/phone|mobile|contact/i.test(k)) {
+        } else if (/phone|mobile|contact|whatsapp/i.test(k)) {
           out[k] = maskPhone(v);
         } else {
           out[k] = walk(v);

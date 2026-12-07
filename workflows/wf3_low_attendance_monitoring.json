@@ -61,13 +61,27 @@
     {
       "parameters": {
         "conditions": {
-          "boolean": [
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
             {
-              "value1": "={{ $json.record_status === 'EVALUATED' && Boolean($json.batch_code) }}",
-              "value2": true
+              "id": "wf3-evaluable-if-cond-1",
+              "leftValue": "={{ $json.record_status === 'EVALUATED' && Boolean($json.batch_code) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
             }
-          ]
-        }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
       },
       "id": "wf3-evaluable-if",
       "name": "Is Evaluable Attendance Record?",
@@ -88,13 +102,27 @@
     {
       "parameters": {
         "conditions": {
-          "boolean": [
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
             {
-              "value1": "={{ Number($json.denominator_classes) > 0 && Number($json.percentage) < Number($json.threshold_pct) }}",
-              "value2": true
+              "id": "wf3-below-if-cond-1",
+              "leftValue": "={{ Number($json.denominator_classes) > 0 && Number($json.percentage) < Number($json.threshold_pct) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
             }
-          ]
-        }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
       },
       "id": "wf3-below-if",
       "name": "Is Below Threshold (< 80%)?",
@@ -145,13 +173,27 @@
     {
       "parameters": {
         "conditions": {
-          "boolean": [
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
             {
-              "value1": "={{ $json.id !== undefined && $json.id !== null && String($json.id).trim() !== '' && Number($json.id) > 0 }}",
-              "value2": true
+              "id": "wf3-new-alert-if-cond-1",
+              "leftValue": "={{ $json.id !== undefined && $json.id !== null && String($json.id).trim() !== '' && Number($json.id) > 0 }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
             }
-          ]
-        }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
       },
       "id": "wf3-new-alert-if",
       "name": "Newly Opened Alert?",

@@ -55,13 +55,27 @@
     {
       "parameters": {
         "conditions": {
-          "boolean": [
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
             {
-              "value1": "={{ $json.has_eligible }}",
-              "value2": true
+              "id": "wf2-leave-if-cond-1",
+              "leftValue": "={{ $json.has_eligible }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
             }
-          ]
-        }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
       },
       "id": "wf2-leave-if",
       "name": "Any Eligible Unexcused Absentees?",
@@ -114,13 +128,27 @@
     {
       "parameters": {
         "conditions": {
-          "boolean": [
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
             {
-              "value1": "={{ $json.has_new }}",
-              "value2": true
+              "id": "wf2-new-dispatch-if-cond-1",
+              "leftValue": "={{ $json.has_new }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
             }
-          ]
-        }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
       },
       "id": "wf2-new-dispatch-if",
       "name": "Any Newly Reserved Dispatch?",
@@ -142,13 +170,27 @@
     {
       "parameters": {
         "conditions": {
-          "boolean": [
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
             {
-              "value1": "={{ $json.dry_run === false && $json.reserved_new === true && Boolean($json.dispatch_id) }}",
-              "value2": true
+              "id": "wf2-dryrun-if-cond-1",
+              "leftValue": "={{ $json.dry_run === false && $json.reserved_new === true && Boolean($json.dispatch_id) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
             }
-          ]
-        }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
       },
       "id": "wf2-dryrun-if",
       "name": "Live Send Enabled (Not Dry Run)?",

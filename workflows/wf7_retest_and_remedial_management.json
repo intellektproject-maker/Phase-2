@@ -54,13 +54,27 @@
     {
       "parameters": {
         "conditions": {
-          "boolean": [
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
             {
-              "value1": "={{ $json.has_eligible }}",
-              "value2": true
+              "id": "wf7-flag-if-cond-1",
+              "leftValue": "={{ $json.has_eligible }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
             }
-          ]
-        }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
       },
       "id": "wf7-flag-if",
       "name": "Has Eligible Remedial/Retest Records?",
@@ -113,13 +127,27 @@
     {
       "parameters": {
         "conditions": {
-          "boolean": [
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
             {
-              "value1": "={{ $json.has_reserve }}",
-              "value2": true
+              "id": "wf7-has-reserve-if-cond-1",
+              "leftValue": "={{ $json.has_reserve }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
             }
-          ]
-        }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
       },
       "id": "wf7-has-reserve-if",
       "name": "Any Notifications to Reserve?",
@@ -172,13 +200,27 @@
     {
       "parameters": {
         "conditions": {
-          "boolean": [
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
             {
-              "value1": "={{ $json.has_live_sends }}",
-              "value2": true
+              "id": "wf7-live-if-cond-1",
+              "leftValue": "={{ $json.has_live_sends }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
             }
-          ]
-        }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
       },
       "id": "wf7-live-if",
       "name": "Live Send Enabled (Not Dry Run)?",
