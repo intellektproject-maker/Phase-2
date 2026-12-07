@@ -5006,7 +5006,7 @@ runTest('WF5 PDF scorecard generation processes multi-student batches, reassocia
         json: {}, // n8n httpRequest responseFormat='file' strips upstream JSON!
         binary: {
           scorecard_pdf: {
-            data: Buffer.from(`PDF::${testMatch ? testMatch[1] : '?'}::${iaMatch ? iaMatch[1] : idx}`).toString('base64'),
+            data: Buffer.from(`%PDF-PDF::${testMatch ? testMatch[1] : '?'}::${iaMatch ? iaMatch[1] : idx}`).toString('base64'),
             mimeType: 'application/pdf',
             fileName: 'scorecard_pdf.pdf',
           },
@@ -5229,7 +5229,7 @@ runTest('WF5 PDF scorecard generation processes multi-student batches, reassocia
   assert.strictEqual(res1.wf6Calls[0].binary.scorecard_pdf.fileName, 'SUN-WF5-01_IA9801_scorecard.pdf');
   assert.strictEqual(
     Buffer.from(res1.wf6Calls[0].binary.scorecard_pdf.data, 'base64').toString('utf8'),
-    'PDF::SUN-WF5-01::IA9801'
+    '%PDF-PDF::SUN-WF5-01::IA9801'
   );
   assert.strictEqual(res1.outcomes.length, 1);
   assert.strictEqual(res1.outcomes[0].outcome, 'SENT_TO_WF6');
@@ -5260,7 +5260,7 @@ runTest('WF5 PDF scorecard generation processes multi-student batches, reassocia
   assert.strictEqual(dbMulti.find((r) => r.ia_number === 'IA9802').pdf_generated, false);
   for (const call of resMulti.wf6Calls) {
     const decodedPdf = Buffer.from(call.binary.scorecard_pdf.data, 'base64').toString('utf8');
-    assert.strictEqual(decodedPdf, `PDF::SUN-WF5-02::${call.json.ia_number}`);
+    assert.strictEqual(decodedPdf, `%PDF-PDF::SUN-WF5-02::${call.json.ia_number}`);
     assert.strictEqual(call.binary.scorecard_pdf.fileName, `SUN-WF5-02_${call.json.ia_number}_scorecard.pdf`);
   }
 
@@ -5574,7 +5574,7 @@ runTest('WF6 WhatsApp scorecard dispatch preserves binaries, processes multi-stu
       ? {
         binary: {
           scorecard_pdf: {
-            data: Buffer.from(pdfText, 'utf8').toString('base64'),
+            data: Buffer.from(pdfText.startsWith('%PDF-') ? pdfText : `%PDF-${pdfText}`, 'utf8').toString('base64'),
             mimeType: 'application/pdf',
             fileName: `${test_id}_${ia_number}_scorecard.pdf`,
           },
@@ -5913,10 +5913,10 @@ runTest('WF6 WhatsApp scorecard dispatch preserves binaries, processes multi-stu
   );
   assert.strictEqual(call9901Student.chatId, '919000000102@c.us'); // 09000000102 normalized!
   assert.strictEqual(call9901Student.file.filename, 'SUN-WF6-LIVE_IA9901_scorecard.pdf');
-  assert.strictEqual(Buffer.from(call9901Student.file.data, 'base64').toString('utf8'), 'PDF::IA9901');
+  assert.strictEqual(Buffer.from(call9901Student.file.data, 'base64').toString('utf8'), '%PDF-PDF::IA9901');
   assert.strictEqual(call9902Parent.chatId, '919000000103@c.us');
   assert.strictEqual(call9902Parent.file.filename, 'SUN-WF6-LIVE_IA9902_scorecard.pdf');
-  assert.strictEqual(Buffer.from(call9902Parent.file.data, 'base64').toString('utf8'), 'PDF::IA9902');
+  assert.strictEqual(Buffer.from(call9902Parent.file.data, 'base64').toString('utf8'), '%PDF-PDF::IA9902');
 
   // Verify DB persistence: sent vs failed + retry_count + redacted last_error
   const d9901Parent = dbLive.dispatchLog.find((d) => d.ia_number === 'IA9901' && d.recipient_role === 'parent');
