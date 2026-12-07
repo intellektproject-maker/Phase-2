@@ -11,7 +11,10 @@
       "name": "Workflow Documentation",
       "type": "n8n-nodes-base.stickyNote",
       "typeVersion": 1,
-      "position": [140, 20]
+      "position": [
+        140,
+        20
+      ]
     },
     {
       "parameters": {},
@@ -19,7 +22,10 @@
       "name": "Execute Workflow Trigger",
       "type": "n8n-nodes-base.executeWorkflowTrigger",
       "typeVersion": 1.1,
-      "position": [140, 320]
+      "position": [
+        140,
+        320
+      ]
     },
     {
       "parameters": {
@@ -31,7 +37,10 @@
       "name": "Fetch Authoritative Exam Policy",
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.5,
-      "position": [320, 320],
+      "position": [
+        320,
+        320
+      ],
       "executeOnce": true,
       "credentials": {
         "postgres": {
@@ -49,7 +58,10 @@
       "name": "Validate Student Eligibility & Safety Config",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [540, 320]
+      "position": [
+        540,
+        320
+      ]
     },
     {
       "parameters": {
@@ -80,7 +92,10 @@
       "name": "Has Eligible Remedial/Retest Records?",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
-      "position": [760, 320]
+      "position": [
+        760,
+        320
+      ]
     },
     {
       "parameters": {
@@ -91,12 +106,15 @@
       "name": "Expand Eligible Action Items",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [980, 240]
+      "position": [
+        980,
+        240
+      ]
     },
     {
       "parameters": {
         "operation": "executeQuery",
-        "query": "WITH er AS (\n  SELECT er0.id, er0.test_id, er0.ia_number, er0.student_name, er0.subject_name, er0.is_absent, er0.percentage\n  FROM phase2_exam_results er0\n  WHERE ($1::bigint IS NOT NULL AND er0.id = $1::bigint)\n     OR ($1::bigint IS NULL AND TRIM(er0.test_id) = TRIM($2) AND UPPER(TRIM(er0.ia_number)) = UPPER(TRIM($3)))\n  LIMIT 2\n), er_checked AS (\n  SELECT\n    COUNT(*) AS match_count,\n    MAX(id) AS exam_result_id,\n    MAX(test_id) AS db_test_id,\n    MAX(ia_number) AS db_ia_number,\n    MAX(student_name) AS student_name,\n    MAX(subject_name) AS db_subject_name,\n    BOOL_OR(is_absent) AS db_is_absent,\n    MAX(percentage) AS db_percentage\n  FROM er\n), er_valid AS (\n  SELECT\n    ec.*,\n    CASE\n      WHEN ec.match_count = 0 THEN 'EXAM_RESULT_NOT_FOUND'\n      WHEN ec.match_count > 1 THEN 'AMBIGUOUS_EXAM_RESULT'\n      WHEN TRIM(ec.db_test_id) <> TRIM($2) OR UPPER(TRIM(ec.db_ia_number)) <> UPPER(TRIM($3)) THEN 'EXAM_IDENTITY_MISMATCH'\n      WHEN ec.db_is_absent IS DISTINCT FROM $7::boolean THEN 'EXAM_ABSENCE_MISMATCH'\n      WHEN $7::boolean = TRUE AND (ec.db_percentage IS NOT NULL OR $4 <> 'RETEST_REQUIRED') THEN 'EXAM_ABSENT_STATE_INCONSISTENT'\n      WHEN $7::boolean = FALSE AND (ec.db_percentage IS NULL OR $8::numeric IS NULL OR ABS(ec.db_percentage - $8::numeric) > 0.01) THEN 'EXAM_PERCENTAGE_MISMATCH'\n      WHEN $4 = 'REMEDIAL_CLASS' AND ($7::boolean = TRUE OR ec.db_percentage >= $9::numeric) THEN 'EXAM_THRESHOLD_MISMATCH'\n      ELSE NULL\n    END AS consistency_error\n  FROM er_checked ec\n), fac AS (\n  SELECT f.faculty_id, f.name AS faculty_name, f.phone AS faculty_phone\n  FROM er_valid ev\n  JOIN subjects s ON LOWER(TRIM(s.subject_name)) = LOWER(TRIM(COALESCE(NULLIF($5, ''), ev.db_subject_name, '')))\n  JOIN faculty f ON f.subject_id = s.subject_id\n  WHERE ev.consistency_error IS NULL\n  ORDER BY f.faculty_id ASC\n  LIMIT 1\n), sc AS (\n  SELECT sc0.parent_phone, sc0.student_phone, TRUE AS contact_found\n  FROM phase2_student_contacts sc0\n  WHERE UPPER(TRIM(sc0.ia_number)) = UPPER(TRIM($3))\n  LIMIT 1\n), ins AS (\n  INSERT INTO phase2_remedial_actions (\n    exam_result_id, ia_number, action_type, subject_name, assigned_faculty_id, status\n  )\n  SELECT\n    ev.exam_result_id,\n    UPPER(TRIM($3)),\n    $4,\n    COALESCE(NULLIF($5, ''), ev.db_subject_name),\n    fac.faculty_id,\n    'Pending'\n  FROM er_valid ev\n  LEFT JOIN fac ON TRUE\n  WHERE ev.consistency_error IS NULL\n    AND COALESCE(NULLIF($5, ''), ev.db_subject_name) IS NOT NULL\n  ON CONFLICT (exam_result_id, action_type) DO NOTHING\n  RETURNING id, exam_result_id, ia_number, action_type, subject_name, assigned_faculty_id, faculty_notified, parent_notified, scheduled_date, scheduled_slot, status\n), existing AS (\n  SELECT ra.id, ra.exam_result_id, ra.ia_number, ra.action_type, ra.subject_name, ra.assigned_faculty_id, ra.faculty_notified, ra.parent_notified, ra.scheduled_date, ra.scheduled_slot, ra.status\n  FROM er_valid ev\n  JOIN phase2_remedial_actions ra\n    ON ra.exam_result_id = ev.exam_result_id AND ra.action_type = $4\n  WHERE ev.consistency_error IS NULL\n  LIMIT 1\n)\nSELECT\n  (ev.consistency_error IS NULL) AS exam_result_resolved,\n  ev.consistency_error,\n  ev.match_count AS exam_match_count,\n  ev.exam_result_id,\n  ev.db_test_id,\n  ev.db_ia_number,\n  ev.student_name,\n  ev.db_is_absent,\n  ev.db_percentage,\n  $2::varchar AS test_id,\n  UPPER(TRIM($3)) AS ia_number,\n  $4::varchar AS action_type,\n  COALESCE(ins.subject_name, existing.subject_name, NULLIF($5, ''), ev.db_subject_name) AS subject_name,\n  (ins.id IS NOT NULL) AS created_new,\n  COALESCE(ins.id, existing.id) AS action_id,\n  COALESCE(ins.assigned_faculty_id, existing.assigned_faculty_id, fac.faculty_id) AS assigned_faculty_id,\n  COALESCE(ins.faculty_notified, existing.faculty_notified, FALSE) AS faculty_notified,\n  COALESCE(ins.parent_notified, existing.parent_notified, FALSE) AS parent_notified,\n  COALESCE(ins.scheduled_date, existing.scheduled_date) AS scheduled_date,\n  COALESCE(ins.scheduled_slot, existing.scheduled_slot) AS scheduled_slot,\n  COALESCE(ins.status, existing.status) AS action_status,\n  fac.faculty_name,\n  fac.faculty_phone,\n  COALESCE(sc.contact_found, FALSE) AS contact_found,\n  sc.parent_phone,\n  $6::integer AS input_index\nFROM (SELECT 1) AS driver\nLEFT JOIN er_valid ev ON TRUE\nLEFT JOIN fac ON TRUE\nLEFT JOIN sc ON TRUE\nLEFT JOIN ins ON TRUE\nLEFT JOIN existing ON ins.id IS NULL;",
+        "query": "WITH er AS (\n  SELECT er0.id, er0.test_id, er0.ia_number, er0.student_name, er0.subject_name, er0.is_absent, er0.percentage\n  FROM phase2_exam_results er0\n  WHERE ($1::bigint IS NOT NULL AND er0.id = $1::bigint)\n     OR ($1::bigint IS NULL AND TRIM(er0.test_id) = TRIM($2) AND UPPER(TRIM(er0.ia_number)) = UPPER(TRIM($3)))\n  LIMIT 2\n), er_checked AS (\n  SELECT\n    COUNT(*) AS match_count,\n    MAX(id) AS exam_result_id,\n    MAX(test_id) AS db_test_id,\n    MAX(ia_number) AS db_ia_number,\n    MAX(student_name) AS student_name,\n    MAX(subject_name) AS db_subject_name,\n    BOOL_OR(is_absent) AS db_is_absent,\n    MAX(percentage) AS db_percentage\n  FROM er\n), er_valid AS (\n  SELECT\n    ec.*,\n    CASE\n      WHEN ec.match_count = 0 THEN 'EXAM_RESULT_NOT_FOUND'\n      WHEN ec.match_count > 1 THEN 'AMBIGUOUS_EXAM_RESULT'\n      WHEN TRIM(ec.db_test_id) <> TRIM($2) OR UPPER(TRIM(ec.db_ia_number)) <> UPPER(TRIM($3)) THEN 'EXAM_IDENTITY_MISMATCH'\n      WHEN ec.db_is_absent IS DISTINCT FROM $7::boolean THEN 'EXAM_ABSENCE_MISMATCH'\n      WHEN $7::boolean = TRUE AND (ec.db_percentage IS NOT NULL OR $4 <> 'RETEST_REQUIRED') THEN 'EXAM_ABSENT_STATE_INCONSISTENT'\n      WHEN $7::boolean = FALSE AND (ec.db_percentage IS NULL OR $8::numeric IS NULL OR ABS(ec.db_percentage - $8::numeric) > 0.01) THEN 'EXAM_PERCENTAGE_MISMATCH'\n      WHEN $4 = 'REMEDIAL_CLASS' AND ($7::boolean = TRUE OR ec.db_percentage >= $9::numeric) THEN 'EXAM_THRESHOLD_MISMATCH'\n      ELSE NULL\n    END AS consistency_error\n  FROM er_checked ec\n), fac AS (\n  SELECT f.faculty_id, f.name AS faculty_name, f.phone AS faculty_phone\n  FROM er_valid ev\n  JOIN subjects s ON LOWER(TRIM(s.subject_name)) = LOWER(TRIM(COALESCE(NULLIF($5, ''), ev.db_subject_name, '')))\n  JOIN faculty f ON f.subject_id = s.subject_id\n  WHERE ev.consistency_error IS NULL\n  ORDER BY f.faculty_id ASC\n  LIMIT 1\n), sc AS (\n  SELECT sc0.parent_phone, sc0.student_phone, TRUE AS contact_found\n  FROM phase2_student_contacts sc0\n  WHERE UPPER(TRIM(sc0.ia_number)) = UPPER(TRIM($3))\n    AND sc0.is_active = TRUE\n  ORDER BY sc0.updated_at DESC NULLS LAST, sc0.created_at DESC NULLS LAST\n  LIMIT 1\n), ins AS (\n  INSERT INTO phase2_remedial_actions (\n    exam_result_id, ia_number, action_type, subject_name, assigned_faculty_id, status\n  )\n  SELECT\n    ev.exam_result_id,\n    UPPER(TRIM($3)),\n    $4,\n    COALESCE(NULLIF($5, ''), ev.db_subject_name),\n    fac.faculty_id,\n    'Pending'\n  FROM er_valid ev\n  LEFT JOIN fac ON TRUE\n  WHERE ev.consistency_error IS NULL\n    AND COALESCE(NULLIF($5, ''), ev.db_subject_name) IS NOT NULL\n  ON CONFLICT (exam_result_id, action_type) DO NOTHING\n  RETURNING id, exam_result_id, ia_number, action_type, subject_name, assigned_faculty_id, faculty_notified, parent_notified, scheduled_date, scheduled_slot, status\n), existing AS (\n  SELECT ra.id, ra.exam_result_id, ra.ia_number, ra.action_type, ra.subject_name, ra.assigned_faculty_id, ra.faculty_notified, ra.parent_notified, ra.scheduled_date, ra.scheduled_slot, ra.status\n  FROM er_valid ev\n  JOIN phase2_remedial_actions ra\n    ON ra.exam_result_id = ev.exam_result_id AND ra.action_type = $4\n  WHERE ev.consistency_error IS NULL\n  LIMIT 1\n)\nSELECT\n  (ev.consistency_error IS NULL) AS exam_result_resolved,\n  ev.consistency_error,\n  ev.match_count AS exam_match_count,\n  ev.exam_result_id,\n  ev.db_test_id,\n  ev.db_ia_number,\n  ev.student_name,\n  ev.db_is_absent,\n  ev.db_percentage,\n  $2::varchar AS test_id,\n  UPPER(TRIM($3)) AS ia_number,\n  $4::varchar AS action_type,\n  COALESCE(ins.subject_name, existing.subject_name, NULLIF($5, ''), ev.db_subject_name) AS subject_name,\n  (ins.id IS NOT NULL) AS created_new,\n  COALESCE(ins.id, existing.id) AS action_id,\n  COALESCE(ins.assigned_faculty_id, existing.assigned_faculty_id, fac.faculty_id) AS assigned_faculty_id,\n  COALESCE(ins.faculty_notified, existing.faculty_notified, FALSE) AS faculty_notified,\n  COALESCE(ins.parent_notified, existing.parent_notified, FALSE) AS parent_notified,\n  COALESCE(ins.scheduled_date, existing.scheduled_date) AS scheduled_date,\n  COALESCE(ins.scheduled_slot, existing.scheduled_slot) AS scheduled_slot,\n  COALESCE(ins.status, existing.status) AS action_status,\n  fac.faculty_name,\n  fac.faculty_phone,\n  COALESCE(sc.contact_found, FALSE) AS contact_found,\n  sc.parent_phone,\n  $6::integer AS input_index\nFROM (SELECT 1) AS driver\nLEFT JOIN er_valid ev ON TRUE\nLEFT JOIN fac ON TRUE\nLEFT JOIN sc ON TRUE\nLEFT JOIN ins ON TRUE\nLEFT JOIN existing ON ins.id IS NULL;",
         "options": {
           "queryReplacement": "={{ [$json.exam_result_id, $json.test_id, $json.ia_number, $json.remedial_flag, $json.subject_name || null, $json._input_index, $json.is_absent, $json.percentage, $json.policy_threshold] }}"
         }
@@ -105,7 +123,10 @@
       "name": "Create Idempotent Remedial/Retest Record",
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.5,
-      "position": [1200, 240],
+      "position": [
+        1200,
+        240
+      ],
       "credentials": {
         "postgres": {
           "id": "POSTGRES_PHASE2_CREDENTIAL",
@@ -122,7 +143,10 @@
       "name": "Prepare Parent & Faculty Notifications",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [1420, 240]
+      "position": [
+        1420,
+        240
+      ]
     },
     {
       "parameters": {
@@ -153,7 +177,10 @@
       "name": "Any Notifications to Reserve?",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
-      "position": [1640, 240]
+      "position": [
+        1640,
+        240
+      ]
     },
     {
       "parameters": {
@@ -164,7 +191,10 @@
       "name": "Expand Notification Reservations",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [1860, 160]
+      "position": [
+        1860,
+        160
+      ]
     },
     {
       "parameters": {
@@ -178,7 +208,10 @@
       "name": "Reserve Idempotent Remedial Alert",
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.5,
-      "position": [2080, 160],
+      "position": [
+        2080,
+        160
+      ],
       "credentials": {
         "postgres": {
           "id": "POSTGRES_PHASE2_CREDENTIAL",
@@ -195,7 +228,10 @@
       "name": "Filter Newly Reserved Notifications",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [2300, 160]
+      "position": [
+        2300,
+        160
+      ]
     },
     {
       "parameters": {
@@ -226,7 +262,10 @@
       "name": "Live Send Enabled (Not Dry Run)?",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
-      "position": [2520, 160]
+      "position": [
+        2520,
+        160
+      ]
     },
     {
       "parameters": {
@@ -237,7 +276,10 @@
       "name": "Expand Live Notifications",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [2740, 80]
+      "position": [
+        2740,
+        80
+      ]
     },
     {
       "parameters": {
@@ -261,11 +303,18 @@
       "name": "WhatsApp Adapter Send Remedial Alert",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [2960, 80],
+      "position": [
+        2960,
+        80
+      ],
       "retryOnFail": true,
       "maxTries": 3,
       "waitBetweenTries": 5000,
-      "continueOnFail": true
+      "continueOnFail": true,
+      "settings": {
+        "retryOnFail": false,
+        "continueOnFail": true
+      }
     },
     {
       "parameters": {
@@ -276,7 +325,10 @@
       "name": "Pair Remedial Delivery Result",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [3180, 80]
+      "position": [
+        3180,
+        80
+      ]
     },
     {
       "parameters": {
@@ -290,7 +342,10 @@
       "name": "Record Remedial Delivery & Action Flags",
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.5,
-      "position": [3400, 80],
+      "position": [
+        3400,
+        80
+      ],
       "continueOnFail": true,
       "alwaysOutputData": true,
       "credentials": {
@@ -309,66 +364,209 @@
       "name": "Summarize WF7 Outcomes",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [3640, 240]
+      "position": [
+        3640,
+        240
+      ]
     }
   ],
   "connections": {
     "Execute Workflow Trigger": {
-      "main": [[{ "node": "Fetch Authoritative Exam Policy", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Fetch Authoritative Exam Policy",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Fetch Authoritative Exam Policy": {
-      "main": [[{ "node": "Validate Student Eligibility & Safety Config", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Validate Student Eligibility & Safety Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Validate Student Eligibility & Safety Config": {
-      "main": [[{ "node": "Has Eligible Remedial/Retest Records?", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Has Eligible Remedial/Retest Records?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Has Eligible Remedial/Retest Records?": {
       "main": [
-        [{ "node": "Expand Eligible Action Items", "type": "main", "index": 0 }],
-        [{ "node": "Summarize WF7 Outcomes", "type": "main", "index": 0 }]
+        [
+          {
+            "node": "Expand Eligible Action Items",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Summarize WF7 Outcomes",
+            "type": "main",
+            "index": 0
+          }
+        ]
       ]
     },
     "Expand Eligible Action Items": {
-      "main": [[{ "node": "Create Idempotent Remedial/Retest Record", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Create Idempotent Remedial/Retest Record",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Create Idempotent Remedial/Retest Record": {
-      "main": [[{ "node": "Prepare Parent & Faculty Notifications", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Prepare Parent & Faculty Notifications",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Prepare Parent & Faculty Notifications": {
-      "main": [[{ "node": "Any Notifications to Reserve?", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Any Notifications to Reserve?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Any Notifications to Reserve?": {
       "main": [
-        [{ "node": "Expand Notification Reservations", "type": "main", "index": 0 }],
-        [{ "node": "Summarize WF7 Outcomes", "type": "main", "index": 0 }]
+        [
+          {
+            "node": "Expand Notification Reservations",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Summarize WF7 Outcomes",
+            "type": "main",
+            "index": 0
+          }
+        ]
       ]
     },
     "Expand Notification Reservations": {
-      "main": [[{ "node": "Reserve Idempotent Remedial Alert", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Reserve Idempotent Remedial Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Reserve Idempotent Remedial Alert": {
-      "main": [[{ "node": "Filter Newly Reserved Notifications", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Filter Newly Reserved Notifications",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Filter Newly Reserved Notifications": {
-      "main": [[{ "node": "Live Send Enabled (Not Dry Run)?", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Live Send Enabled (Not Dry Run)?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Live Send Enabled (Not Dry Run)?": {
       "main": [
-        [{ "node": "Expand Live Notifications", "type": "main", "index": 0 }],
-        [{ "node": "Summarize WF7 Outcomes", "type": "main", "index": 0 }]
+        [
+          {
+            "node": "Expand Live Notifications",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Summarize WF7 Outcomes",
+            "type": "main",
+            "index": 0
+          }
+        ]
       ]
     },
     "Expand Live Notifications": {
-      "main": [[{ "node": "WhatsApp Adapter Send Remedial Alert", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "WhatsApp Adapter Send Remedial Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "WhatsApp Adapter Send Remedial Alert": {
-      "main": [[{ "node": "Pair Remedial Delivery Result", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Pair Remedial Delivery Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Pair Remedial Delivery Result": {
-      "main": [[{ "node": "Record Remedial Delivery & Action Flags", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Record Remedial Delivery & Action Flags",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Record Remedial Delivery & Action Flags": {
-      "main": [[{ "node": "Summarize WF7 Outcomes", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Summarize WF7 Outcomes",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     }
   },
   "settings": {
