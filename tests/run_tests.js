@@ -5285,7 +5285,7 @@ runTest('WF5 PDF scorecard generation processes multi-student batches, reassocia
       const ia = html.includes('IA9801') ? 'IA9801' : 'IA9803';
       return {
         json: {},
-        binary: { scorecard_pdf: { data: Buffer.from(`PDF::SUN-WF5-03::${ia}`).toString('base64'), mimeType: 'application/pdf', fileName: 'out.pdf' } },
+        binary: { scorecard_pdf: { data: Buffer.from(`%PDF-PDF::SUN-WF5-03::${ia}`).toString('base64'), mimeType: 'application/pdf', fileName: 'out.pdf' } },
         pairedItem: { item: idx },
       };
     },
@@ -5354,7 +5354,7 @@ runTest('WF5 PDF scorecard generation processes multi-student batches, reassocia
     dbExamRows: dbSafe,
     gotenbergHandler: (item, idx) => ({
       json: {},
-      binary: { scorecard_pdf: { data: Buffer.from('PDF::SAFE').toString('base64'), mimeType: 'application/pdf', fileName: 'ignored.pdf' } },
+      binary: { scorecard_pdf: { data: Buffer.from('%PDF-PDF::SAFE').toString('base64'), mimeType: 'application/pdf', fileName: 'ignored.pdf' } },
       pairedItem: { item: idx },
     }),
   });
