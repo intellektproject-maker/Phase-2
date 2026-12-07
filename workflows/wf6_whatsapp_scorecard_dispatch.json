@@ -3,7 +3,7 @@
   "nodes": [
     {
       "parameters": {
-        "content": "## WF6: WhatsApp Scorecard Dispatch & Delivery ACK Handler\n- Looks up separate parent_phone and student_phone from phase2_student_contacts\n- Builds separate idempotency keys including recipient_role & message_type=scorecard_pdf\n- Enforces WHATSAPP_DRY_RUN=true by default\n- Includes secondary webhook /whatsapp-status for delivery ACK tracking",
+        "content": "## WF6: WhatsApp Scorecard Dispatch\n- Dry-run uses a separate idempotency key suffix so it cannot block later authorized live delivery\n- Only active Phase 2 contact records are eligible\n- PDF bytes are read via n8n binary-data helper and base64-encoded before WAHA JSON sendFile\n- Automatic HTTP retries are disabled to avoid duplicate sends after ambiguous timeouts\n- Delivery ACK updates are monotonic (late ACKs cannot downgrade delivered/read)",
         "height": 220,
         "width": 460
       },
@@ -11,7 +11,10 @@
       "name": "Workflow Documentation",
       "type": "n8n-nodes-base.stickyNote",
       "typeVersion": 1,
-      "position": [140, 20]
+      "position": [
+        140,
+        20
+      ]
     },
     {
       "parameters": {},
@@ -19,7 +22,10 @@
       "name": "Execute Workflow Trigger",
       "type": "n8n-nodes-base.executeWorkflowTrigger",
       "typeVersion": 1.1,
-      "position": [140, 300]
+      "position": [
+        140,
+        300
+      ]
     },
     {
       "parameters": {
@@ -30,7 +36,10 @@
       "name": "Validate Incoming Scorecard Items",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [320, 300]
+      "position": [
+        320,
+        300
+      ]
     },
     {
       "parameters": {
@@ -61,7 +70,10 @@
       "name": "Has Valid Scorecard Items?",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
-      "position": [520, 300]
+      "position": [
+        520,
+        300
+      ]
     },
     {
       "parameters": {
@@ -72,12 +84,15 @@
       "name": "Expand Valid Student Inputs",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [720, 220]
+      "position": [
+        720,
+        220
+      ]
     },
     {
       "parameters": {
         "operation": "executeQuery",
-        "query": "SELECT\n  $1::varchar AS req_ia_number,\n  $2::varchar AS req_test_id,\n  $3::integer AS req_trigger_index,\n  sc.parent_phone,\n  sc.student_phone,\n  (sc.ia_number IS NOT NULL) AS contact_found\nFROM (SELECT 1) AS driver\nLEFT JOIN phase2_student_contacts sc\n  ON UPPER(TRIM(sc.ia_number)) = UPPER(TRIM($1))\nLIMIT 1;",
+        "query": "SELECT\n  $1::varchar AS req_ia_number,\n  $2::varchar AS req_test_id,\n  $3::integer AS req_trigger_index,\n  sc.parent_phone,\n  sc.student_phone,\n  (sc.ia_number IS NOT NULL) AS contact_found\nFROM (SELECT 1) AS driver\nLEFT JOIN LATERAL (\n  SELECT ia_number, parent_phone, student_phone\n  FROM phase2_student_contacts\n  WHERE UPPER(TRIM(ia_number)) = UPPER(TRIM($1))\n    AND is_active = TRUE\n  ORDER BY updated_at DESC NULLS LAST, created_at DESC NULLS LAST\n  LIMIT 1\n) sc ON TRUE;",
         "options": {
           "queryReplacement": "={{ [$json.ia_number, $json.test_id, $json._trigger_index] }}"
         }
@@ -86,7 +101,10 @@
       "name": "Fetch Parent & Student Phones",
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.5,
-      "position": [920, 220],
+      "position": [
+        920,
+        220
+      ],
       "credentials": {
         "postgres": {
           "id": "POSTGRES_PHASE2_CREDENTIAL",
@@ -97,13 +115,16 @@
     {
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "const env = $('Validate Incoming Scorecard Items').first().json;\nconst studentItems = $('Expand Valid Student Inputs').all();\nconst contactRows = $input.all().map((i) => i.json || {});\n\nconst byTrigIdx = new Map();\nconst byKey = new Map();\nfor (const si of studentItems) {\n  byTrigIdx.set(si.json._trigger_index, si);\n  byKey.set(`${si.json.test_id}::${si.json.ia_number.toUpperCase()}`, si);\n}\n\nconst normPhone = (raw) => {\n  const rawStr = String(raw ?? '').trim();\n  if (!rawStr) return { empty: true, valid: false, e164: null, masked: '[NO_PHONE]' };\n  let d = rawStr.replace(/[^\\d+]/g, '');\n  if (d.startsWith('+')) {\n    d = d.slice(1).replace(/\\D/g, '');\n  } else {\n    d = d.replace(/\\D/g, '');\n    if (d.startsWith('0') && d.length === 11) d = '91' + d.slice(1);\n    else if (d.length === 10) d = '91' + d;\n  }\n  const masked = d.length > 4 ? '******' + d.slice(-4) : (d ? '****' : '[INVALID_PHONE]');\n  if (d.length < 10 || d.length > 15) {\n    return { empty: false, valid: false, e164: null, masked };\n  }\n  return { empty: false, valid: true, e164: '+' + d, masked };\n};\n\nconst evaluated = [];\nconst reserveItems = [];\n\nfor (let i = 0; i < contactRows.length; i++) {\n  const c = contactRows[i] || {};\n  const srcItem = (Number.isInteger(c.req_trigger_index) && byTrigIdx.get(c.req_trigger_index))\n    || (c.req_test_id && c.req_ia_number && byKey.get(`${c.req_test_id}::${String(c.req_ia_number).trim().toUpperCase()}`))\n    || studentItems[i];\n  if (!srcItem) {\n    throw new Error(`Unable to match contact lookup row ${i} back to valid student item`);\n  }\n  const item = srcItem.json;\n  const pdfBin = srcItem.binary && srcItem.binary.scorecard_pdf;\n  if (!pdfBin || !pdfBin.data) {\n    evaluated.push({\n      ia_number: item.ia_number,\n      test_id: item.test_id,\n      recipient_role: 'all',\n      outcome: 'MISSING_PDF_BINARY',\n      sent: false,\n      error: 'Missing scorecard_pdf binary during contact expansion'\n    });\n    continue;\n  }\n  if (c.contact_found === false) {\n    evaluated.push({\n      ia_number: item.ia_number,\n      test_id: item.test_id,\n      recipient_role: 'all',\n      outcome: 'MISSING_CONTACTS',\n      sent: false,\n      error: `No contact record found in phase2_student_contacts for ${item.ia_number}`\n    });\n    continue;\n  }\n\n  const roles = [\n    ['parent', c.parent_phone],\n    ['student', c.student_phone]\n  ];\n  let validCountForStudent = 0;\n  const studentPendingInvalid = [];\n\n  for (const [role, rawPhone] of roles) {\n    const p = normPhone(rawPhone);\n    if (!p.valid) {\n      studentPendingInvalid.push({\n        ia_number: item.ia_number,\n        test_id: item.test_id,\n        recipient_role: role,\n        recipient_masked: p.masked,\n        empty: p.empty\n      });\n      continue;\n    }\n    validCountForStudent += 1;\n    const idempotencyKey = `wa:WF6:${item.test_id}:${item.ia_number}:${role.toUpperCase()}:SCORECARD_PDF`;\n    if (env.config_blocked) {\n      evaluated.push({\n        ia_number: item.ia_number,\n        test_id: item.test_id,\n        student_name: item.student_name,\n        recipient_role: role,\n        recipient_masked: p.masked,\n        pdf_filename: item.pdf_filename,\n        idempotency_key: idempotencyKey,\n        outcome: 'LIVE_SEND_BLOCKED',\n        delivery_status: 'blocked',\n        sent: false,\n        error: env.block_reason\n      });\n      continue;\n    }\n    const envelope = {\n      ...item,\n      recipient_role: role,\n      recipient_e164: p.e164,\n      recipient_masked: p.masked,\n      dry_run: env.dry_run,\n      gateway_provider: env.gateway_provider,\n      idempotency_key: idempotencyKey\n    };\n    evaluated.push({\n      ia_number: item.ia_number,\n      test_id: item.test_id,\n      student_name: item.student_name,\n      recipient_role: role,\n      recipient_masked: p.masked,\n      pdf_filename: item.pdf_filename,\n      idempotency_key: idempotencyKey,\n      dry_run: env.dry_run,\n      outcome: 'ELIGIBLE'\n    });\n    reserveItems.push({ json: envelope, binary: { scorecard_pdf: pdfBin } });\n  }\n\n  for (const inv of studentPendingInvalid) {\n    if (validCountForStudent === 0) {\n      evaluated.push({\n        ia_number: inv.ia_number,\n        test_id: inv.test_id,\n        recipient_role: inv.recipient_role,\n        recipient_masked: inv.recipient_masked,\n        outcome: 'INVALID_OR_MISSING_PHONE',\n        sent: false,\n        error: `No valid parent or student phone for ${inv.ia_number}`\n      });\n    } else if (!inv.empty) {\n      evaluated.push({\n        ia_number: inv.ia_number,\n        test_id: inv.test_id,\n        recipient_role: inv.recipient_role,\n        recipient_masked: inv.recipient_masked,\n        outcome: 'INVALID_OR_MISSING_PHONE',\n        sent: false,\n        error: `Invalid ${inv.recipient_role} phone for ${inv.ia_number}`\n      });\n    } else {\n      evaluated.push({\n        ia_number: inv.ia_number,\n        test_id: inv.test_id,\n        recipient_role: inv.recipient_role,\n        recipient_masked: inv.recipient_masked,\n        outcome: 'NO_PHONE_SKIPPED',\n        sent: false\n      });\n    }\n  }\n}\n\nreturn [{\n  json: {\n    evaluated,\n    reserve_items: reserveItems.map((r) => r.json),\n    has_reserve: reserveItems.length > 0,\n    dry_run: env.dry_run,\n    config_blocked: env.config_blocked\n  }\n}];"
+        "jsCode": "const env = $('Validate Incoming Scorecard Items').first().json;\nconst studentItems = $('Expand Valid Student Inputs').all();\nconst contactRows = $input.all().map((i) => i.json || {});\n\nconst byTrigIdx = new Map();\nconst byKey = new Map();\nfor (const si of studentItems) {\n  byTrigIdx.set(si.json._trigger_index, si);\n  byKey.set(`${si.json.test_id}::${si.json.ia_number.toUpperCase()}`, si);\n}\n\nconst normPhone = (raw) => {\n  const rawStr = String(raw ?? '').trim();\n  if (!rawStr) return { empty: true, valid: false, e164: null, masked: '[NO_PHONE]' };\n  let d = rawStr.replace(/[^\\d+]/g, '');\n  if (d.startsWith('+')) {\n    d = d.slice(1).replace(/\\D/g, '');\n  } else {\n    d = d.replace(/\\D/g, '');\n    if (d.startsWith('0') && d.length === 11) d = '91' + d.slice(1);\n    else if (d.length === 10) d = '91' + d;\n  }\n  const masked = d.length > 4 ? '******' + d.slice(-4) : (d ? '****' : '[INVALID_PHONE]');\n  if (d.length < 10 || d.length > 15) {\n    return { empty: false, valid: false, e164: null, masked };\n  }\n  return { empty: false, valid: true, e164: '+' + d, masked };\n};\n\nconst evaluated = [];\nconst reserveItems = [];\n\nfor (let i = 0; i < contactRows.length; i++) {\n  const c = contactRows[i] || {};\n  const srcItem = (Number.isInteger(c.req_trigger_index) && byTrigIdx.get(c.req_trigger_index))\n    || (c.req_test_id && c.req_ia_number && byKey.get(`${c.req_test_id}::${String(c.req_ia_number).trim().toUpperCase()}`))\n    || studentItems[i];\n  if (!srcItem) {\n    throw new Error(`Unable to match contact lookup row ${i} back to valid student item`);\n  }\n  const item = srcItem.json;\n  const pdfBin = srcItem.binary && srcItem.binary.scorecard_pdf;\n  if (!pdfBin || !pdfBin.data) {\n    evaluated.push({\n      ia_number: item.ia_number,\n      test_id: item.test_id,\n      recipient_role: 'all',\n      outcome: 'MISSING_PDF_BINARY',\n      sent: false,\n      error: 'Missing scorecard_pdf binary during contact expansion'\n    });\n    continue;\n  }\n  if (c.contact_found === false) {\n    evaluated.push({\n      ia_number: item.ia_number,\n      test_id: item.test_id,\n      recipient_role: 'all',\n      outcome: 'MISSING_CONTACTS',\n      sent: false,\n      error: `No contact record found in phase2_student_contacts for ${item.ia_number}`\n    });\n    continue;\n  }\n\n  const roles = [\n    ['parent', c.parent_phone],\n    ['student', c.student_phone]\n  ];\n  let validCountForStudent = 0;\n  const studentPendingInvalid = [];\n\n  for (const [role, rawPhone] of roles) {\n    const p = normPhone(rawPhone);\n    if (!p.valid) {\n      studentPendingInvalid.push({\n        ia_number: item.ia_number,\n        test_id: item.test_id,\n        recipient_role: role,\n        recipient_masked: p.masked,\n        empty: p.empty\n      });\n      continue;\n    }\n    validCountForStudent += 1;\n    const baseIdempotencyKey = `wa:WF6:${item.test_id}:${item.ia_number}:${role.toUpperCase()}:SCORECARD_PDF`;\n    const idempotencyKey = env.dry_run ? `${baseIdempotencyKey}:DRY_RUN` : baseIdempotencyKey;\n    if (env.config_blocked) {\n      evaluated.push({\n        ia_number: item.ia_number,\n        test_id: item.test_id,\n        student_name: item.student_name,\n        recipient_role: role,\n        recipient_masked: p.masked,\n        pdf_filename: item.pdf_filename,\n        idempotency_key: idempotencyKey,\n        outcome: 'LIVE_SEND_BLOCKED',\n        delivery_status: 'blocked',\n        sent: false,\n        error: env.block_reason\n      });\n      continue;\n    }\n    const envelope = {\n      ...item,\n      recipient_role: role,\n      recipient_e164: p.e164,\n      recipient_masked: p.masked,\n      dry_run: env.dry_run,\n      gateway_provider: env.gateway_provider,\n      idempotency_key: idempotencyKey\n    };\n    evaluated.push({\n      ia_number: item.ia_number,\n      test_id: item.test_id,\n      student_name: item.student_name,\n      recipient_role: role,\n      recipient_masked: p.masked,\n      pdf_filename: item.pdf_filename,\n      idempotency_key: idempotencyKey,\n      dry_run: env.dry_run,\n      outcome: 'ELIGIBLE'\n    });\n    reserveItems.push({ json: envelope, binary: { scorecard_pdf: pdfBin } });\n  }\n\n  for (const inv of studentPendingInvalid) {\n    if (validCountForStudent === 0) {\n      evaluated.push({\n        ia_number: inv.ia_number,\n        test_id: inv.test_id,\n        recipient_role: inv.recipient_role,\n        recipient_masked: inv.recipient_masked,\n        outcome: 'INVALID_OR_MISSING_PHONE',\n        sent: false,\n        error: `No valid parent or student phone for ${inv.ia_number}`\n      });\n    } else if (!inv.empty) {\n      evaluated.push({\n        ia_number: inv.ia_number,\n        test_id: inv.test_id,\n        recipient_role: inv.recipient_role,\n        recipient_masked: inv.recipient_masked,\n        outcome: 'INVALID_OR_MISSING_PHONE',\n        sent: false,\n        error: `Invalid ${inv.recipient_role} phone for ${inv.ia_number}`\n      });\n    } else {\n      evaluated.push({\n        ia_number: inv.ia_number,\n        test_id: inv.test_id,\n        recipient_role: inv.recipient_role,\n        recipient_masked: inv.recipient_masked,\n        outcome: 'NO_PHONE_SKIPPED',\n        sent: false\n      });\n    }\n  }\n}\n\nreturn [{\n  json: {\n    evaluated,\n    reserve_items: reserveItems.map((r) => r.json),\n    has_reserve: reserveItems.length > 0,\n    dry_run: env.dry_run,\n    config_blocked: env.config_blocked\n  }\n}];"
       },
       "id": "wf6-expand",
       "name": "Prepare Parent & Student Envelopes",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [1120, 220]
+      "position": [
+        1120,
+        220
+      ]
     },
     {
       "parameters": {
@@ -134,7 +155,10 @@
       "name": "Any Eligible Recipients to Reserve?",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
-      "position": [1320, 220]
+      "position": [
+        1320,
+        220
+      ]
     },
     {
       "parameters": {
@@ -145,7 +169,10 @@
       "name": "Expand Recipients for Reservation",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [1520, 140]
+      "position": [
+        1520,
+        140
+      ]
     },
     {
       "parameters": {
@@ -159,7 +186,10 @@
       "name": "Reserve Idempotent PDF Dispatch",
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.5,
-      "position": [1720, 140],
+      "position": [
+        1720,
+        140
+      ],
       "credentials": {
         "postgres": {
           "id": "POSTGRES_PHASE2_CREDENTIAL",
@@ -176,7 +206,10 @@
       "name": "Filter Newly Reserved Dispatches & Reattach Binary",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [1920, 140]
+      "position": [
+        1920,
+        140
+      ]
     },
     {
       "parameters": {
@@ -207,18 +240,24 @@
       "name": "Live Send Enabled (Not Dry Run)?",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
-      "position": [2120, 140]
+      "position": [
+        2120,
+        140
+      ]
     },
     {
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "const state = $('Filter Newly Reserved Dispatches & Reattach Binary').first().json;\nconst expanded = $('Expand Recipients for Reservation').all();\nconst byKey = new Map(expanded.map((e) => [e.json.idempotency_key, e]));\n\nreturn (state.live_sends || []).map((r, idx) => {\n  const srcItem = byKey.get(r.idempotency_key);\n  if (!srcItem || !srcItem.binary || !srcItem.binary.scorecard_pdf || !srcItem.binary.scorecard_pdf.data) {\n    throw new Error(`Missing scorecard_pdf binary for live WAHA dispatch ${r.idempotency_key}`);\n  }\n  return {\n    json: { ...r, _live_index: idx },\n    binary: {\n      scorecard_pdf: {\n        ...srcItem.binary.scorecard_pdf,\n        mimeType: srcItem.binary.scorecard_pdf.mimeType || 'application/pdf',\n        fileName: r.pdf_filename\n      }\n    }\n  };\n});"
+        "jsCode": "const state = $('Filter Newly Reserved Dispatches & Reattach Binary').first().json;\nconst expanded = $('Expand Recipients for Reservation').all();\nconst byKey = new Map(expanded.map((e) => [e.json.idempotency_key, e]));\nconst out = [];\nfor (let idx = 0; idx < (state.live_sends || []).length; idx++) {\n  const r = state.live_sends[idx];\n  const srcItem = byKey.get(r.idempotency_key);\n  if (!srcItem || !srcItem.binary || !srcItem.binary.scorecard_pdf) {\n    throw new Error('Missing scorecard PDF binary for authorized WAHA dispatch');\n  }\n  const buffer = await this.helpers.getBinaryDataBuffer(idx, 'scorecard_pdf');\n  if (!Buffer.isBuffer(buffer) || buffer.length < 5 || buffer.subarray(0,5).toString('ascii') !== '%PDF-') {\n    throw new Error('Scorecard payload is not a valid PDF');\n  }\n  out.push({\n    json: { ...r, _live_index: idx, pdf_base64: buffer.toString('base64') },\n    binary: { scorecard_pdf: srcItem.binary.scorecard_pdf }\n  });\n}\nreturn out;"
       },
       "id": "wf6-expand-live",
       "name": "Expand Live Sends with PDF Binary",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [2320, 80]
+      "position": [
+        2320,
+        80
+      ]
     },
     {
       "parameters": {
@@ -235,18 +274,25 @@
         },
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ session: $env.WAHA_SESSION || 'default', chatId: $json.recipient_e164.replace('+','') + '@c.us', file: { mimetype: $binary.scorecard_pdf.mimeType || 'application/pdf', filename: $json.pdf_filename, data: $binary.scorecard_pdf.data }, caption: `Intellekt Academy Scorecard - ${$json.subject_name} (${$json.test_id})` }) }}",
+        "jsonBody": "={{ JSON.stringify({ session: $env.WAHA_SESSION || 'default', chatId: $json.recipient_e164.replace('+','') + '@c.us', file: { mimetype: 'application/pdf', filename: $json.pdf_filename, data: $json.pdf_base64 }, caption: `Intellekt Academy Scorecard - ${$json.subject_name} (${$json.test_id})` }) }}",
         "options": {}
       },
       "id": "wf6-waha-pdf",
       "name": "WhatsApp Adapter Send PDF",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [2520, 80],
+      "position": [
+        2520,
+        80
+      ],
       "retryOnFail": true,
       "maxTries": 3,
       "waitBetweenTries": 5000,
-      "continueOnFail": true
+      "continueOnFail": true,
+      "settings": {
+        "retryOnFail": false,
+        "continueOnFail": true
+      }
     },
     {
       "parameters": {
@@ -257,7 +303,10 @@
       "name": "Pair Delivery Result with Dispatch ID",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [2720, 80]
+      "position": [
+        2720,
+        80
+      ]
     },
     {
       "parameters": {
@@ -271,7 +320,10 @@
       "name": "Record PDF Delivery Result",
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.5,
-      "position": [2920, 80],
+      "position": [
+        2920,
+        80
+      ],
       "continueOnFail": true,
       "alwaysOutputData": true,
       "credentials": {
@@ -290,7 +342,10 @@
       "name": "Summarize WF6 Outcomes",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [3140, 220]
+      "position": [
+        3140,
+        220
+      ]
     },
     {
       "parameters": {
@@ -303,7 +358,10 @@
       "name": "Webhook WhatsApp ACK Status",
       "type": "n8n-nodes-base.webhook",
       "typeVersion": 2,
-      "position": [140, 560],
+      "position": [
+        140,
+        560
+      ],
       "webhookId": "phase2-whatsapp-status"
     },
     {
@@ -314,7 +372,10 @@
       "name": "Verify & Validate ACK Payload",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [340, 560]
+      "position": [
+        340,
+        560
+      ]
     },
     {
       "parameters": {
@@ -345,7 +406,10 @@
       "name": "Is ACK Authorized?",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
-      "position": [540, 560]
+      "position": [
+        540,
+        560
+      ]
     },
     {
       "parameters": {
@@ -359,7 +423,10 @@
       "name": "Respond 401 ACK Unauthorized",
       "type": "n8n-nodes-base.respondToWebhook",
       "typeVersion": 1.1,
-      "position": [540, 760]
+      "position": [
+        540,
+        760
+      ]
     },
     {
       "parameters": {
@@ -390,7 +457,10 @@
       "name": "Is ACK Payload Valid?",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
-      "position": [740, 560]
+      "position": [
+        740,
+        560
+      ]
     },
     {
       "parameters": {
@@ -404,12 +474,15 @@
       "name": "Respond 400 ACK Validation Error",
       "type": "n8n-nodes-base.respondToWebhook",
       "typeVersion": 1.1,
-      "position": [740, 760]
+      "position": [
+        740,
+        760
+      ]
     },
     {
       "parameters": {
         "operation": "executeQuery",
-        "query": "WITH upd AS (\n  UPDATE phase2_whatsapp_dispatch\n  SET delivery_status = $2,\n      delivered_at = CASE WHEN $2 IN ('delivered','read') THEN COALESCE(delivered_at, NOW()) ELSE delivered_at END,\n      sent_at = CASE WHEN $2 = 'sent' THEN COALESCE(sent_at, NOW()) ELSE sent_at END,\n      updated_at = NOW()\n  WHERE gateway_message_id = $1\n  RETURNING id, gateway_message_id, delivery_status, delivered_at\n)\nSELECT\n  (upd.id IS NOT NULL) AS matched,\n  upd.id AS dispatch_id,\n  COALESCE(upd.gateway_message_id, $1) AS gateway_message_id,\n  upd.delivery_status,\n  upd.delivered_at\nFROM (SELECT 1) AS driver\nLEFT JOIN upd ON TRUE;",
+        "query": "WITH upd AS (\n  UPDATE phase2_whatsapp_dispatch d\n  SET delivery_status = CASE\n        WHEN d.delivery_status = 'read' THEN 'read'\n        WHEN d.delivery_status = 'delivered' AND $2 IN ('sent','failed') THEN 'delivered'\n        WHEN d.delivery_status = 'sent' AND $2 = 'failed' THEN 'sent'\n        WHEN $2 = 'read' THEN 'read'\n        WHEN $2 = 'delivered' THEN 'delivered'\n        ELSE $2\n      END,\n      delivered_at = CASE WHEN $2 IN ('delivered','read') THEN COALESCE(d.delivered_at, NOW()) ELSE d.delivered_at END,\n      sent_at = CASE WHEN $2 = 'sent' THEN COALESCE(d.sent_at, NOW()) ELSE d.sent_at END,\n      updated_at = NOW()\n  WHERE d.gateway_message_id = $1\n  RETURNING d.id, d.gateway_message_id, d.delivery_status, d.delivered_at\n)\nSELECT\n  (upd.id IS NOT NULL) AS matched,\n  upd.id AS dispatch_id,\n  COALESCE(upd.gateway_message_id, $1) AS gateway_message_id,\n  upd.delivery_status,\n  upd.delivered_at\nFROM (SELECT 1) AS driver\nLEFT JOIN upd ON TRUE;",
         "options": {
           "queryReplacement": "={{ [$json.gateway_message_id, $json.ack_status] }}"
         }
@@ -418,7 +491,10 @@
       "name": "Update Delivery ACK Status",
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.5,
-      "position": [940, 560],
+      "position": [
+        940,
+        560
+      ],
       "credentials": {
         "postgres": {
           "id": "POSTGRES_PHASE2_CREDENTIAL",
@@ -455,7 +531,10 @@
       "name": "Matching Dispatch Updated?",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
-      "position": [1140, 560]
+      "position": [
+        1140,
+        560
+      ]
     },
     {
       "parameters": {
@@ -469,7 +548,10 @@
       "name": "Respond 200 ACK Recorded",
       "type": "n8n-nodes-base.respondToWebhook",
       "typeVersion": 1.1,
-      "position": [1340, 480]
+      "position": [
+        1340,
+        480
+      ]
     },
     {
       "parameters": {
@@ -483,89 +565,284 @@
       "name": "Respond 404 Dispatch Not Found",
       "type": "n8n-nodes-base.respondToWebhook",
       "typeVersion": 1.1,
-      "position": [1340, 660]
+      "position": [
+        1340,
+        660
+      ]
     }
   ],
   "connections": {
     "Execute Workflow Trigger": {
-      "main": [[{ "node": "Validate Incoming Scorecard Items", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Validate Incoming Scorecard Items",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Validate Incoming Scorecard Items": {
-      "main": [[{ "node": "Has Valid Scorecard Items?", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Has Valid Scorecard Items?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Has Valid Scorecard Items?": {
       "main": [
-        [{ "node": "Expand Valid Student Inputs", "type": "main", "index": 0 }],
-        [{ "node": "Summarize WF6 Outcomes", "type": "main", "index": 0 }]
+        [
+          {
+            "node": "Expand Valid Student Inputs",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Summarize WF6 Outcomes",
+            "type": "main",
+            "index": 0
+          }
+        ]
       ]
     },
     "Expand Valid Student Inputs": {
-      "main": [[{ "node": "Fetch Parent & Student Phones", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Fetch Parent & Student Phones",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Fetch Parent & Student Phones": {
-      "main": [[{ "node": "Prepare Parent & Student Envelopes", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Prepare Parent & Student Envelopes",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Prepare Parent & Student Envelopes": {
-      "main": [[{ "node": "Any Eligible Recipients to Reserve?", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Any Eligible Recipients to Reserve?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Any Eligible Recipients to Reserve?": {
       "main": [
-        [{ "node": "Expand Recipients for Reservation", "type": "main", "index": 0 }],
-        [{ "node": "Summarize WF6 Outcomes", "type": "main", "index": 0 }]
+        [
+          {
+            "node": "Expand Recipients for Reservation",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Summarize WF6 Outcomes",
+            "type": "main",
+            "index": 0
+          }
+        ]
       ]
     },
     "Expand Recipients for Reservation": {
-      "main": [[{ "node": "Reserve Idempotent PDF Dispatch", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Reserve Idempotent PDF Dispatch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Reserve Idempotent PDF Dispatch": {
-      "main": [[{ "node": "Filter Newly Reserved Dispatches & Reattach Binary", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Filter Newly Reserved Dispatches & Reattach Binary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Filter Newly Reserved Dispatches & Reattach Binary": {
-      "main": [[{ "node": "Live Send Enabled (Not Dry Run)?", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Live Send Enabled (Not Dry Run)?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Live Send Enabled (Not Dry Run)?": {
       "main": [
-        [{ "node": "Expand Live Sends with PDF Binary", "type": "main", "index": 0 }],
-        [{ "node": "Summarize WF6 Outcomes", "type": "main", "index": 0 }]
+        [
+          {
+            "node": "Expand Live Sends with PDF Binary",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Summarize WF6 Outcomes",
+            "type": "main",
+            "index": 0
+          }
+        ]
       ]
     },
     "Expand Live Sends with PDF Binary": {
-      "main": [[{ "node": "WhatsApp Adapter Send PDF", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "WhatsApp Adapter Send PDF",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "WhatsApp Adapter Send PDF": {
-      "main": [[{ "node": "Pair Delivery Result with Dispatch ID", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Pair Delivery Result with Dispatch ID",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Pair Delivery Result with Dispatch ID": {
-      "main": [[{ "node": "Record PDF Delivery Result", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Record PDF Delivery Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Record PDF Delivery Result": {
-      "main": [[{ "node": "Summarize WF6 Outcomes", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Summarize WF6 Outcomes",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Webhook WhatsApp ACK Status": {
-      "main": [[{ "node": "Verify & Validate ACK Payload", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Verify & Validate ACK Payload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Verify & Validate ACK Payload": {
-      "main": [[{ "node": "Is ACK Authorized?", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Is ACK Authorized?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Is ACK Authorized?": {
       "main": [
-        [{ "node": "Is ACK Payload Valid?", "type": "main", "index": 0 }],
-        [{ "node": "Respond 401 ACK Unauthorized", "type": "main", "index": 0 }]
+        [
+          {
+            "node": "Is ACK Payload Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 401 ACK Unauthorized",
+            "type": "main",
+            "index": 0
+          }
+        ]
       ]
     },
     "Is ACK Payload Valid?": {
       "main": [
-        [{ "node": "Update Delivery ACK Status", "type": "main", "index": 0 }],
-        [{ "node": "Respond 400 ACK Validation Error", "type": "main", "index": 0 }]
+        [
+          {
+            "node": "Update Delivery ACK Status",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 400 ACK Validation Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
       ]
     },
     "Update Delivery ACK Status": {
-      "main": [[{ "node": "Matching Dispatch Updated?", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Matching Dispatch Updated?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Matching Dispatch Updated?": {
       "main": [
-        [{ "node": "Respond 200 ACK Recorded", "type": "main", "index": 0 }],
-        [{ "node": "Respond 404 Dispatch Not Found", "type": "main", "index": 0 }]
+        [
+          {
+            "node": "Respond 200 ACK Recorded",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 404 Dispatch Not Found",
+            "type": "main",
+            "index": 0
+          }
+        ]
       ]
     }
   },
