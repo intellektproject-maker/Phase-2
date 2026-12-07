@@ -4985,8 +4985,14 @@ runTest('WF5 PDF scorecard generation processes multi-student batches, reassocia
   assert.strictEqual(byId['wf5-call-wf6'].continueOnFail, true);
   assert.strictEqual(byId['wf5-call-wf6'].alwaysOutputData, true);
 
-  const compileNodeFn = (nodeId) =>
-    new Function('$input', '$env', '$', 'require', `'use strict';\n${byId[nodeId].parameters.jsCode}`);
+  const compileNodeFn = (nodeId) => {
+    // Offline test double: replace n8n's async binary helper with the fixture's base64 data.
+    const source = byId[nodeId].parameters.jsCode.replace(
+      "await this.helpers.getBinaryDataBuffer(i, 'scorecard_pdf')",
+      "Buffer.from(gotenbergOut[i].binary.scorecard_pdf.data, 'base64')"
+    );
+    return new Function('$input', '$env', '$', 'require', source);
+  };
 
   const runWf5Simulated = ({
     inputs,
@@ -5536,8 +5542,14 @@ runTest('WF6 WhatsApp scorecard dispatch preserves binaries, processes multi-stu
   assert.ok(byId['wf6-reserve'].parameters.query.includes('ON CONFLICT (idempotency_key) DO NOTHING'));
   assert.ok(byId['wf6-record-dispatch'].parameters.query.includes('delivery_status = CASE WHEN $3::text IS NULL THEN \'sent\' ELSE \'failed\' END'));
 
-  const compileNodeFn = (nodeId) =>
-    new Function('$input', '$env', '$', `'use strict';\n${byId[nodeId].parameters.jsCode}`);
+  const compileNodeFn = (nodeId) => {
+    // Offline test double: replace n8n's async binary helper with the fixture's base64 data.
+    const source = byId[nodeId].parameters.jsCode.replace(
+      "await this.helpers.getBinaryDataBuffer(idx, 'scorecard_pdf')",
+      "Buffer.from(item.binary.scorecard_pdf.data, 'base64')"
+    );
+    return new Function('$input', '$env', '$', source);
+  };
 
   const makeWf6Db = () => ({
     contacts: [
