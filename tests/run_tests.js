@@ -3091,24 +3091,70 @@ runTest('WF1 redesigned pipeline handles writable CTE outcomes, single aggregate
 });
 
 runTest('WF2 absentee notification processes multi-student batches, checks approved leave, tracks dispatch/message IDs, enforces dry-run, and isolates failures', () => {
-  const wf2 = JSON.parse(fs.readFileSync(path.join(ROOT, 'workflows', 'wf2_absentee_whatsapp_notifications.json'), 'utf8'));
+  const wf2Raw = fs.readFileSync(path.join(ROOT, 'workflows', 'wf2_absentee_whatsapp_notifications.json'), 'utf8');
+  const wf2 = parseStrictJsonNoDups(wf2Raw, 'wf2_absentee_whatsapp_notifications.json');
   const nodesById = Object.fromEntries(wf2.nodes.map((n) => [n.id, n]));
 
   // Structural guarantees
   assert.strictEqual(wf2.settings?.errorWorkflow, 'WF8_ERROR_HANDLING_MONITORING');
   assert.ok(!nodesById['wf2-prepare-msg'].parameters.jsCode.includes('$input.first()'), 'Must not restrict to $input.first()');
   assert.strictEqual(nodesById['wf2-waha-send'].continueOnFail, true);
-  assert.ok(nodesById['wf2-reserve-dispatch'].parameters.query.includes('WITH res AS ('));
+  assert.strictEqual(nodesById['wf2-waha-send'].retryOnFail, false, 'HTTP auto-retry must be disabled so DB-controlled retries are unambiguous');
+  assert.strictEqual(nodesById['wf2-waha-send'].maxTries, undefined, 'maxTries must not multiply DB retry attempts');
+  assert.ok(nodesById['wf2-fetch-context'].parameters.query.includes('LEFT JOIN LATERAL'), 'Must use deterministic LATERAL contact selection');
+  assert.ok(nodesById['wf2-fetch-context'].parameters.query.includes('sc0.is_active DESC'), 'Must prioritize active contacts');
+  assert.ok(nodesById['wf2-fetch-context'].parameters.query.includes('contact_is_active'));
+  assert.ok(nodesById['wf2-reserve-dispatch'].parameters.query.includes('WITH ins AS ('));
+  assert.ok(nodesById['wf2-reserve-dispatch'].parameters.query.includes('retried AS ('));
+  assert.ok(nodesById['wf2-reserve-dispatch'].parameters.query.includes('needs_attendance_reconcile'));
+  assert.ok(nodesById['wf2-pair-delivery'], 'wf2-pair-delivery Code node must exist');
   assert.ok(nodesById['wf2-record-dispatch'].parameters.query.includes('gateway_message_id'));
   assert.ok(nodesById['wf2-record-dispatch'].parameters.query.includes('sent_at'));
   assert.ok(nodesById['wf2-record-dispatch'].parameters.query.includes('delivery_status'));
+  assert.strictEqual(nodesById['wf2-update-log'].continueOnFail, true);
+  assert.ok(nodesById['wf2-reconcile-log'], 'wf2-reconcile-log node must exist');
+  assert.strictEqual(nodesById['wf2-reconcile-log'].continueOnFail, true);
+  assert.ok(nodesById['wf2-reconcile-log'].parameters.query.includes("wd.delivery_status IN ('sent', 'delivered', 'read')"));
   assert.ok(!nodesById['wf2-reserve-dispatch'].continueOnFail, 'DB errors must fail to WF8');
+  assert.strictEqual(new Set(wf2.nodes.map((n) => n.id)).size, wf2.nodes.length);
+  assert.strictEqual(new Set(wf2.nodes.map((n) => n.name)).size, wf2.nodes.length);
+  const wf2Names = new Set(wf2.nodes.map((n) => n.name));
+  const expectedWf2Conns = {
+    'Execute Workflow Trigger': [['Check Approved Leave & Parent Contact']],
+    'Check Approved Leave & Parent Contact': [['Normalize Phone & Build Idempotent Payload']],
+    'Normalize Phone & Build Idempotent Payload': [['Any Eligible Unexcused Absentees?']],
+    'Any Eligible Unexcused Absentees?': [['Expand Eligible Absentees'], ['Summarize WF2 Outcomes']],
+    'Expand Eligible Absentees': [['Reserve Idempotent WhatsApp Dispatch']],
+    'Reserve Idempotent WhatsApp Dispatch': [['Filter Newly Reserved Dispatch']],
+    'Filter Newly Reserved Dispatch': [['Any Newly Reserved Dispatch?']],
+    'Any Newly Reserved Dispatch?': [['Expand Newly Reserved'], ['Check Reconciliation Needed']],
+    'Expand Newly Reserved': [['Live Send Enabled (Not Dry Run)?']],
+    'Live Send Enabled (Not Dry Run)?': [['WhatsApp Adapter Send Text'], ['Update Parent_Alert_Sent Flag (Dry Run)']],
+    'WhatsApp Adapter Send Text': [['Pair Gateway Delivery Result']],
+    'Pair Gateway Delivery Result': [['Record Gateway Dispatch Result']],
+    'Record Gateway Dispatch Result': [['Update Parent_Alert_Sent Flag']],
+    'Update Parent_Alert_Sent Flag': [['Check Reconciliation Needed']],
+    'Update Parent_Alert_Sent Flag (Dry Run)': [['Check Reconciliation Needed']],
+    'Check Reconciliation Needed': [['Any Attendance Flag Reconciliation Needed?']],
+    'Any Attendance Flag Reconciliation Needed?': [['Expand Reconciliation Items'], ['Summarize WF2 Outcomes']],
+    'Expand Reconciliation Items': [['Reconcile Attendance Alert Flag']],
+    'Reconcile Attendance Alert Flag': [['Summarize WF2 Outcomes']],
+  };
+  assert.deepStrictEqual(Object.keys(wf2.connections).sort(), Object.keys(expectedWf2Conns).sort());
+  for (const [src, exp] of Object.entries(expectedWf2Conns)) {
+    assert.ok(wf2Names.has(src), `Missing source ${src}`);
+    const actual = wf2.connections[src].main.map((b) => b.map((e) => e.node));
+    assert.deepStrictEqual(actual, exp, `WF2 branch mismatch on ${src}`);
+  }
 
   const compile = (id) => new Function('$input', '$env', '$', nodesById[id].parameters.jsCode);
   const runPrep = compile('wf2-prepare-msg');
   const runExpElig = compile('wf2-expand-eligible');
   const runFilterRes = compile('wf2-filter-reserved');
   const runExpRes = compile('wf2-expand-reserved');
+  const runPairDelivery = compile('wf2-pair-delivery');
+  const runCheckReconcile = compile('wf2-check-reconcile');
+  const runExpReconcile = compile('wf2-expand-reconcile');
   const runSummary = compile('wf2-summary');
   const evalExpr = (expr, { $json = {}, $env = {}, $ = () => { throw new Error('unset'); } } = {}) => {
     const clean = String(expr).replace(/^=\{\{\s*/, '').replace(/\s*\}\}$/, '');
@@ -3121,6 +3167,8 @@ runTest('WF2 absentee notification processes multi-student batches, checks appro
     env = { WHATSAPP_DRY_RUN: 'true', WHATSAPP_PROVIDER: 'dry_run', WAHA_BASE_URL: 'http://waha:3000', WAHA_SESSION: 'default' },
     gatewayHandler = () => ({ id: 'waha-msg-1' }),
     forceDbError = false,
+    forceAttUpdateError = null,
+    forceReconcileError = null,
   }) => {
     const snap = new Map();
     const wrap = (items) => ({ all: () => items, first: () => items[0], item: items[0] });
@@ -3131,7 +3179,7 @@ runTest('WF2 absentee notification processes multi-student batches, checks appro
     };
     const gatewayCalls = [];
 
-    // 1. wf2-fetch-context (SQL simulation per input)
+    // 1. wf2-fetch-context (SQL simulation per input with deterministic LATERAL contact sort)
     const fetched = [];
     for (const inp of inputs) {
       if (forceDbError) throw new Error('Simulated Postgres error -> WF8');
@@ -3140,7 +3188,24 @@ runTest('WF2 absentee notification processes multi-student batches, checks appro
         fetched.push({ json: { req_attendance_id: inp.attendance_id, attendance_id: null } });
         continue;
       }
-      const contact = dbState.contacts.find((c) => c.ia_number.trim().toUpperCase() === al.ia_number.trim().toUpperCase());
+      const matchingContacts = dbState.contacts
+        .filter((c) => c.ia_number.trim().toUpperCase() === al.ia_number.trim().toUpperCase())
+        .slice()
+        .sort((a, b) => {
+          const activeDiff = (b.is_active === true ? 1 : 0) - (a.is_active === true ? 1 : 0);
+          if (activeDiff !== 0) return activeDiff;
+          const phoneA = String(a.parent_phone || '').trim() ? 0 : 1;
+          const phoneB = String(b.parent_phone || '').trim() ? 0 : 1;
+          if (phoneA !== phoneB) return phoneA - phoneB;
+          const updDiff = String(b.updated_at || '').localeCompare(String(a.updated_at || ''));
+          if (updDiff !== 0) return updDiff;
+          const syncDiff = String(b.synced_at || '').localeCompare(String(a.synced_at || ''));
+          if (syncDiff !== 0) return syncDiff;
+          const crtDiff = String(b.created_at || '').localeCompare(String(a.created_at || ''));
+          if (crtDiff !== 0) return crtDiff;
+          return String(a.ia_number).localeCompare(String(b.ia_number));
+        });
+      const contact = matchingContacts[0] || null;
       const hasLeave = dbState.approvedLeaves.some(
         (lv) =>
           lv.ia_number.trim().toUpperCase() === al.ia_number.trim().toUpperCase() &&
@@ -3157,6 +3222,9 @@ runTest('WF2 absentee notification processes multi-student batches, checks appro
           ia_number: al.ia_number,
           student_name: al.student_name,
           effective_status: al.effective_status,
+          parent_alert_sent: Boolean(al.parent_alert_sent),
+          contact_found: Boolean(contact),
+          contact_is_active: contact ? contact.is_active === true : false,
           parent_phone: contact ? contact.parent_phone : null,
           has_approved_leave: hasLeave,
         },
@@ -3172,25 +3240,60 @@ runTest('WF2 absentee notification processes multi-student batches, checks appro
       const eligOut = runExpElig(wrap(prepOut), env, makeDollar());
       snap.set('Expand Eligible Absentees', eligOut);
 
-      // 3. wf2-reserve-dispatch writable CTE per eligible item
+      // 3. wf2-reserve-dispatch atomic ins + retried CTE simulation per eligible item
       const resRepl = nodesById['wf2-reserve-dispatch'].parameters.options.queryReplacement;
       const resOut = [];
       for (const item of eligOut) {
-        const [k, ia, masked, provider, status, attId, dryRunFlag] = evalExpr(resRepl, { $json: item.json, $: makeDollar() });
+        const [k, ia, masked, provider, status, attId, dryRunFlag, maxRetries, curAlertSent] = evalExpr(resRepl, { $json: item.json, $: makeDollar() });
         const existing = dbState.whatsappDispatch.find((d) => d.idempotency_key === k);
         if (existing) {
-          resOut.push({
-            json: {
-              reserved_new: false,
-              dispatch_id: existing.id,
-              delivery_status: existing.delivery_status,
-              idempotency_key: k,
-              attendance_id: attId,
-              ia_number: ia,
-              parent_masked: masked,
-              dry_run: dryRunFlag,
-            },
-          });
+          if (dryRunFlag === false && existing.delivery_status === 'failed' && existing.retry_count < maxRetries) {
+            existing.delivery_status = 'pending';
+            existing.gateway_provider = provider;
+            existing.recipient_phone_masked = masked;
+            resOut.push({
+              json: {
+                reserved_new: true,
+                is_retry: true,
+                dispatch_id: existing.id,
+                delivery_status: existing.delivery_status,
+                existing_gateway_message_id: existing.gateway_message_id || null,
+                existing_sent_at: existing.sent_at || null,
+                retry_count: existing.retry_count,
+                retry_exhausted: false,
+                needs_attendance_reconcile: false,
+                idempotency_key: k,
+                attendance_id: attId,
+                ia_number: ia,
+                parent_masked: masked,
+                dry_run: dryRunFlag,
+              },
+            });
+          } else {
+            const needsReconcile =
+              dryRunFlag === false &&
+              ['sent', 'delivered', 'read'].includes(existing.delivery_status) &&
+              Boolean(String(existing.gateway_message_id || '').trim()) &&
+              curAlertSent === false;
+            resOut.push({
+              json: {
+                reserved_new: false,
+                is_retry: false,
+                dispatch_id: existing.id,
+                delivery_status: existing.delivery_status,
+                existing_gateway_message_id: existing.gateway_message_id || null,
+                existing_sent_at: existing.sent_at || null,
+                retry_count: existing.retry_count,
+                retry_exhausted: existing.delivery_status === 'failed' && existing.retry_count >= maxRetries,
+                needs_attendance_reconcile: needsReconcile,
+                idempotency_key: k,
+                attendance_id: attId,
+                ia_number: ia,
+                parent_masked: masked,
+                dry_run: dryRunFlag,
+              },
+            });
+          }
         } else {
           const newRow = {
             id: dbState.whatsappDispatch.length + 1,
@@ -3211,8 +3314,14 @@ runTest('WF2 absentee notification processes multi-student batches, checks appro
           resOut.push({
             json: {
               reserved_new: true,
+              is_retry: false,
               dispatch_id: newRow.id,
               delivery_status: newRow.delivery_status,
+              existing_gateway_message_id: null,
+              existing_sent_at: null,
+              retry_count: 0,
+              retry_exhausted: false,
+              needs_attendance_reconcile: false,
               idempotency_key: k,
               attendance_id: attId,
               ia_number: ia,
@@ -3239,50 +3348,127 @@ runTest('WF2 absentee notification processes multi-student batches, checks appro
           }
         } else {
           const wahaOut = [];
+          const wahaUrlExpr = nodesById['wf2-waha-send'].parameters.url;
           const wahaBodyExpr = nodesById['wf2-waha-send'].parameters.jsonBody;
-          for (const item of expRes) {
+          for (let idx = 0; idx < expRes.length; idx++) {
+            const item = expRes[idx];
+            const url = evalExpr(wahaUrlExpr, { $json: item.json, $env: env, $: makeDollar() });
             const bodyJson = JSON.parse(evalExpr(wahaBodyExpr, { $json: item.json, $env: env, $: makeDollar() }));
-            gatewayCalls.push({ ia_number: item.json.ia_number, body: bodyJson });
+            gatewayCalls.push({ ia_number: item.json.ia_number, url, body: bodyJson });
             try {
               const resp = gatewayHandler(item.json, bodyJson);
-              wahaOut.push({ json: resp });
+              wahaOut.push({ json: resp, pairedItem: { item: idx } });
             } catch (err) {
-              wahaOut.push({ json: { error: { message: err.message } } }); // continueOnFail: true
+              wahaOut.push({ json: { error: { message: err.message } }, pairedItem: { item: idx } }); // continueOnFail: true
             }
           }
           snap.set('WhatsApp Adapter Send Text', wahaOut);
 
+          const pairedOut = runPairDelivery(wrap(wahaOut), env, makeDollar());
+          snap.set('Pair Gateway Delivery Result', pairedOut);
+
           const recReplExpr = nodesById['wf2-record-dispatch'].parameters.options.queryReplacement;
           const recOut = [];
-          for (let i = 0; i < expRes.length; i++) {
+          for (let i = 0; i < pairedOut.length; i++) {
             const params = evalExpr(recReplExpr, {
-              $json: wahaOut[i].json,
-              $: (name) => (name === 'Expand Newly Reserved' ? { item: expRes[i] } : makeDollar()(name)),
+              $json: pairedOut[i].json,
+              $: makeDollar(),
             });
             const [dispId, msgId, errText] = params;
             const dRow = dbState.whatsappDispatch.find((d) => d.id === dispId);
+            const hasValidId = typeof msgId === 'string' && msgId.trim().length > 0;
             if (dRow) {
-              if (!errText) {
+              if (!errText && hasValidId) {
                 dRow.delivery_status = 'sent';
-                if (msgId) dRow.gateway_message_id = msgId;
+                dRow.gateway_message_id = msgId.trim();
                 dRow.sent_at = '2026-12-07T06:55:00Z';
+                dRow.last_error = null;
               } else {
                 dRow.delivery_status = 'failed';
                 dRow.retry_count += 1;
-                dRow.last_error = errText;
+                dRow.last_error = errText || 'Missing or invalid gateway_message_id';
               }
             }
-            recOut.push({ json: { dispatch_id: dRow.id, ia_number: dRow.ia_number, delivery_status: dRow.delivery_status, gateway_message_id: dRow.gateway_message_id, sent_at: dRow.sent_at, last_error: dRow.last_error } });
+            recOut.push({
+              json: {
+                dispatch_id: dRow.id,
+                ia_number: dRow.ia_number,
+                delivery_status: dRow.delivery_status,
+                gateway_message_id: dRow.gateway_message_id,
+                retry_count: dRow.retry_count,
+                sent_at: dRow.sent_at,
+                last_error: dRow.last_error,
+              },
+            });
           }
           snap.set('Record Gateway Dispatch Result', recOut);
 
-          for (let i = 0; i < expRes.length; i++) {
-            const attId = expRes[i].json.attendance_id;
-            const sentFlag = recOut[i].json.delivery_status === 'sent';
+          const updReplExpr = nodesById['wf2-update-log'].parameters.options.queryReplacement;
+          const attUpdOut = [];
+          for (let i = 0; i < recOut.length; i++) {
+            const [attId, delivStatus, gwId] = evalExpr(updReplExpr, {
+              $json: recOut[i].json,
+              $: (name) => (name === 'Pair Gateway Delivery Result' ? { item: pairedOut[i] } : makeDollar()(name)),
+            });
+            const attErrMsg = typeof forceAttUpdateError === 'function' ? forceAttUpdateError(attId) : null;
+            if (attErrMsg) {
+              attUpdOut.push({ json: { error: { message: attErrMsg } } }); // continueOnFail: true
+              continue;
+            }
             const logRow = dbState.attendanceLogs.find((l) => l.attendance_id === attId);
-            if (logRow) logRow.parent_alert_sent = sentFlag;
+            if (logRow) {
+              if (delivStatus === 'sent' && typeof gwId === 'string' && gwId.trim().length > 0) {
+                logRow.parent_alert_sent = true;
+              }
+              attUpdOut.push({ json: { attendance_id: logRow.attendance_id, ia_number: logRow.ia_number, parent_alert_sent: Boolean(logRow.parent_alert_sent) } });
+            } else {
+              attUpdOut.push({ json: {} });
+            }
+          }
+          snap.set('Update Parent_Alert_Sent Flag', attUpdOut);
+        }
+      }
+
+      // Check Reconciliation Needed -> Any Attendance Flag Reconciliation Needed?
+      const checkRecOut = runCheckReconcile(wrap([{}]), env, makeDollar());
+      snap.set('Check Reconciliation Needed', checkRecOut);
+      if (evalExpr(nodesById['wf2-reconcile-if'].parameters.conditions.conditions[0].leftValue, { $json: checkRecOut[0].json })) {
+        const expRecOut = runExpReconcile(wrap(checkRecOut), env, makeDollar());
+        snap.set('Expand Reconciliation Items', expRecOut);
+        const recRepl = nodesById['wf2-reconcile-log'].parameters.options.queryReplacement;
+        const recLogOut = [];
+        for (const rItem of expRecOut) {
+          const [attId, dispId] = evalExpr(recRepl, { $json: rItem.json, $: makeDollar() });
+          const recErrMsg = typeof forceReconcileError === 'function' ? forceReconcileError(attId) : null;
+          if (recErrMsg) {
+            recLogOut.push({ json: { error: { message: recErrMsg } } });
+            continue;
+          }
+          const logRow = dbState.attendanceLogs.find((l) => l.attendance_id === attId);
+          const dispRow = dbState.whatsappDispatch.find((d) => d.id === dispId);
+          if (
+            logRow &&
+            dispRow &&
+            ['sent', 'delivered', 'read'].includes(dispRow.delivery_status) &&
+            Boolean(String(dispRow.gateway_message_id || '').trim())
+          ) {
+            logRow.parent_alert_sent = true;
+            recLogOut.push({
+              json: {
+                attendance_id: logRow.attendance_id,
+                ia_number: logRow.ia_number,
+                parent_alert_sent: true,
+                dispatch_id: dispRow.id,
+                delivery_status: dispRow.delivery_status,
+                gateway_message_id: dispRow.gateway_message_id,
+                sent_at: dispRow.sent_at,
+              },
+            });
+          } else {
+            recLogOut.push({ json: {} });
           }
         }
+        snap.set('Reconcile Attendance Alert Flag', recLogOut);
       }
     }
 
@@ -3299,11 +3485,11 @@ runTest('WF2 absentee notification processes multi-student batches, checks appro
       { attendance_id: 'ATT-BADPHONE', attendance_date: '2026-12-07', ia_number: 'IA9605', student_name: 'Five', subject_id: 10, effective_status: 'Absent', parent_alert_sent: false },
     ],
     contacts: [
-      { ia_number: 'IA9601', parent_phone: '9876543210' },
-      { ia_number: 'IA9602', parent_phone: '+91 98765-43211' },
-      { ia_number: 'IA9603', parent_phone: '9876543212' },
-      { ia_number: 'IA9604', parent_phone: '9876543213' },
-      { ia_number: 'IA9605', parent_phone: '123' }, // invalid
+      { ia_number: 'IA9601', parent_phone: '9876543210', is_active: true },
+      { ia_number: 'IA9602', parent_phone: '+91 98765-43211', is_active: true },
+      { ia_number: 'IA9603', parent_phone: '9876543212', is_active: true },
+      { ia_number: 'IA9604', parent_phone: '9876543213', is_active: true },
+      { ia_number: 'IA9605', parent_phone: '123', is_active: true }, // invalid
     ],
     approvedLeaves: [
       { ia_number: 'IA9603', status: 'Approved', start_date: '2026-12-07', end_date: '2026-12-07', subject_id: null },
@@ -3322,6 +3508,7 @@ runTest('WF2 absentee notification processes multi-student batches, checks appro
   assert.strictEqual(resSingleDry.summary.dry_run, true);
   assert.strictEqual(resSingleDry.summary.outcomes[0].outcome, 'DRY_RUN');
   assert.strictEqual(dbDry.whatsappDispatch[0].delivery_status, 'dry_run');
+  assert.ok(dbDry.whatsappDispatch[0].idempotency_key.endsWith(':DRY_RUN'));
   assert.strictEqual(dbDry.attendanceLogs[0].parent_alert_sent, false);
 
   // Even if WHATSAPP_DRY_RUN='false', WHATSAPP_PROVIDER='dry_run' must STILL block live gateway!
@@ -3332,6 +3519,22 @@ runTest('WF2 absentee notification processes multi-student batches, checks appro
   });
   assert.strictEqual(resProviderGuard.gatewayCalls.length, 0);
   assert.strictEqual(resProviderGuard.summary.outcomes[0].outcome, 'DRY_RUN');
+  assert.strictEqual(dbDry.whatsappDispatch.length, 2);
+
+  // Prior dry-run record must NOT block a later approved live dispatch (and historical dry-run row remains untouched!)
+  const drySnapshotId = dbDry.whatsappDispatch[0].id;
+  const resLiveAfterDry = runWf2Simulated({
+    inputs: [{ attendance_id: 'ATT-1' }],
+    dbState: dbDry,
+    env: { WHATSAPP_DRY_RUN: 'false', WHATSAPP_PROVIDER: 'waha', WAHA_BASE_URL: 'http://waha:3000/' },
+    gatewayHandler: () => ({ id: 'live_after_dry_1' }),
+  });
+  assert.strictEqual(resLiveAfterDry.gatewayCalls.length, 1);
+  assert.strictEqual(resLiveAfterDry.gatewayCalls[0].url, 'http://waha:3000/api/sendText');
+  assert.strictEqual(resLiveAfterDry.summary.outcomes[0].outcome, 'SENT');
+  assert.strictEqual(dbDry.whatsappDispatch.length, 3, 'New live dispatch row must be created separately from dry-run row');
+  assert.strictEqual(dbDry.whatsappDispatch.find((d) => d.id === drySnapshotId).delivery_status, 'dry_run');
+  assert.strictEqual(dbDry.attendanceLogs[0].parent_alert_sent, true);
 
   // 2, 3, 6, 7 & 8. Live batch: ATT-BADPHONE fails validation, ATT-LEAVE skipped (approved leave), ATT-EXCUSED skipped,
   // ATT-1 fails gateway (500), ATT-2 succeeds & persists message ID -> remaining records still succeed!
@@ -3348,7 +3551,7 @@ runTest('WF2 absentee notification processes multi-student batches, checks appro
     env: { WHATSAPP_DRY_RUN: 'false', WHATSAPP_PROVIDER: 'waha', WAHA_BASE_URL: 'http://waha:3000' },
     gatewayHandler: (item) => {
       if (item.ia_number === 'IA9601') {
-        throw new Error('WAHA timeout postgres://postgres:supersecret@host/db');
+        throw new Error('WAHA timeout postgres://postgres:supersecret@host/db "x-api-key":"waha-secret" +919876543210');
       }
       return { key: { id: 'waha_msg_9602' } };
     },
@@ -3375,17 +3578,19 @@ runTest('WF2 absentee notification processes multi-student batches, checks appro
   assert.strictEqual(disp1.retry_count, 1);
   assert.ok(disp1.last_error.includes('[REDACTED_DB_URL]'));
   assert.ok(!disp1.last_error.includes('supersecret'));
+  assert.ok(!disp1.last_error.includes('waha-secret'));
+  assert.ok(!disp1.last_error.includes('9876543210'));
   assert.strictEqual(disp2.delivery_status, 'sent');
   assert.strictEqual(disp2.gateway_message_id, 'waha_msg_9602');
   assert.ok(disp2.sent_at);
   assert.strictEqual(dbLive.attendanceLogs.find((l) => l.attendance_id === 'ATT-1').parent_alert_sent, false);
   assert.strictEqual(dbLive.attendanceLogs.find((l) => l.attendance_id === 'ATT-2').parent_alert_sent, true);
 
-  // 4. Duplicate dispatch must NOT resend or overwrite parent_alert_sent
+  // 4. Duplicate dispatch for already sent must NOT resend or overwrite parent_alert_sent
   const resDup = runWf2Simulated({
     inputs: [{ attendance_id: 'ATT-2' }],
     dbState: dbLive,
-    env: { WHATSAPP_DRY_RUN: 'false', WHATSAPP_PROVIDER: 'waha' },
+    env: { WHATSAPP_DRY_RUN: 'false', WHATSAPP_PROVIDER: 'waha', WAHA_BASE_URL: 'http://waha:3000' },
   });
   assert.strictEqual(resDup.gatewayCalls.length, 0);
   assert.strictEqual(resDup.summary.outcomes[0].outcome, 'DUPLICATE_SKIPPED');
@@ -3396,7 +3601,7 @@ runTest('WF2 absentee notification processes multi-student batches, checks appro
   const resBatchOk = runWf2Simulated({
     inputs: [{ attendance_id: 'ATT-1' }, { attendance_id: 'ATT-2' }],
     dbState: dbBatchOk,
-    env: { WHATSAPP_DRY_RUN: 'false', WHATSAPP_PROVIDER: 'waha' },
+    env: { WHATSAPP_DRY_RUN: 'false', WHATSAPP_PROVIDER: 'waha', WAHA_BASE_URL: 'http://waha:3000' },
     gatewayHandler: (item) => ({ id: `msg_${item.ia_number}` }),
   });
   assert.strictEqual(resBatchOk.gatewayCalls.length, 2);
@@ -3410,6 +3615,259 @@ runTest('WF2 absentee notification processes multi-student batches, checks appro
     () => runWf2Simulated({ inputs: [{ attendance_id: 'ATT-1' }], dbState: dbBatchOk, forceDbError: true }),
     /WF8/
   );
+
+  // Stage 2 WF2 Regression A: Unsupported providers & missing WAHA_BASE_URL fail closed and NEVER call WAHA
+  for (const badEnv of [
+    { WHATSAPP_DRY_RUN: 'false', WHATSAPP_PROVIDER: 'evolution', WAHA_BASE_URL: 'http://waha:3000' },
+    { WHATSAPP_DRY_RUN: 'true', WHATSAPP_PROVIDER: 'evolution', WAHA_BASE_URL: 'http://waha:3000' },
+    { WHATSAPP_DRY_RUN: 'false', WHATSAPP_PROVIDER: 'meta_cloud_api', WAHA_BASE_URL: 'http://waha:3000' },
+    { WHATSAPP_DRY_RUN: 'false', WHATSAPP_PROVIDER: '', WAHA_BASE_URL: 'http://waha:3000' },
+    { WHATSAPP_DRY_RUN: 'false', WHATSAPP_PROVIDER: 'waha', WAHA_BASE_URL: '' },
+  ]) {
+    const dbBlocked = makeWf2Db();
+    const resBlocked = runWf2Simulated({
+      inputs: [{ attendance_id: 'ATT-1' }],
+      dbState: dbBlocked,
+      env: badEnv,
+    });
+    assert.strictEqual(resBlocked.gatewayCalls.length, 0, `Must never call WAHA for env ${JSON.stringify(badEnv)}`);
+    assert.strictEqual(dbBlocked.whatsappDispatch.length, 0, 'Must not reserve dispatch when config is blocked');
+    assert.strictEqual(resBlocked.summary.status, 'completed_with_failures');
+    assert.ok(['UNSUPPORTED_PROVIDER', 'LIVE_SEND_BLOCKED'].includes(resBlocked.summary.outcomes[0].outcome));
+    assert.strictEqual(resBlocked.summary.outcomes[0].parent_alert_sent, false);
+  }
+
+  // Stage 2 WF2 Regression B: Missing or invalid WAHA gateway_message_id records failed + keeps parent_alert_sent=false
+  for (const badWahaResp of [{}, { id: '' }, { id: '   ' }, { id: null }, { id: 'null' }, { message_id: { nested: 1 } }]) {
+    const dbBadGw = makeWf2Db();
+    const resBadGw = runWf2Simulated({
+      inputs: [{ attendance_id: 'ATT-1' }],
+      dbState: dbBadGw,
+      env: { WHATSAPP_DRY_RUN: 'false', WHATSAPP_PROVIDER: 'waha', WAHA_BASE_URL: 'http://waha:3000' },
+      gatewayHandler: () => badWahaResp,
+    });
+    assert.strictEqual(resBadGw.gatewayCalls.length, 1);
+    assert.strictEqual(resBadGw.summary.outcomes[0].outcome, 'GATEWAY_FAILED');
+    assert.strictEqual(resBadGw.summary.outcomes[0].delivery_status, 'failed');
+    assert.strictEqual(resBadGw.summary.outcomes[0].gateway_message_id, null);
+    assert.strictEqual(resBadGw.summary.outcomes[0].parent_alert_sent, false);
+    assert.strictEqual(dbBadGw.whatsappDispatch[0].delivery_status, 'failed');
+    assert.strictEqual(dbBadGw.whatsappDispatch[0].retry_count, 1);
+    assert.strictEqual(dbBadGw.attendanceLogs[0].parent_alert_sent, false);
+  }
+
+  // Stage 2 WF2 Regression C: Controlled retries, concurrency guard ('pending'), and max retry cap
+  const dbRetry = makeWf2Db();
+  // Attempt 1 -> fails (retry_count = 1)
+  const rTry1 = runWf2Simulated({
+    inputs: [{ attendance_id: 'ATT-1' }],
+    dbState: dbRetry,
+    env: { WHATSAPP_DRY_RUN: 'false', WHATSAPP_PROVIDER: 'waha', WAHA_BASE_URL: 'http://waha:3000', WHATSAPP_MAX_RETRIES: '2' },
+    gatewayHandler: () => { throw new Error('502 Bad Gateway'); },
+  });
+  assert.strictEqual(rTry1.summary.outcomes[0].outcome, 'GATEWAY_FAILED');
+  assert.strictEqual(dbRetry.whatsappDispatch[0].retry_count, 1);
+
+  // Concurrent run while another execution holds 'pending' lock -> must skip without calling WAHA
+  dbRetry.whatsappDispatch[0].delivery_status = 'pending';
+  const rConcurrent = runWf2Simulated({
+    inputs: [{ attendance_id: 'ATT-1' }],
+    dbState: dbRetry,
+    env: { WHATSAPP_DRY_RUN: 'false', WHATSAPP_PROVIDER: 'waha', WAHA_BASE_URL: 'http://waha:3000', WHATSAPP_MAX_RETRIES: '2' },
+  });
+  assert.strictEqual(rConcurrent.gatewayCalls.length, 0);
+  assert.strictEqual(rConcurrent.summary.outcomes[0].outcome, 'DUPLICATE_SKIPPED');
+
+  // Attempt 2 (retry 1) -> fails again (retry_count = 2 == max_retries)
+  dbRetry.whatsappDispatch[0].delivery_status = 'failed';
+  const rTry2 = runWf2Simulated({
+    inputs: [{ attendance_id: 'ATT-1' }],
+    dbState: dbRetry,
+    env: { WHATSAPP_DRY_RUN: 'false', WHATSAPP_PROVIDER: 'waha', WAHA_BASE_URL: 'http://waha:3000', WHATSAPP_MAX_RETRIES: '2' },
+    gatewayHandler: () => ({ id: '' }),
+  });
+  assert.strictEqual(rTry2.gatewayCalls.length, 1);
+  assert.strictEqual(dbRetry.whatsappDispatch[0].retry_count, 2);
+
+  // Attempt 3 -> retry_exhausted (must NOT call WAHA again!)
+  const rExhausted = runWf2Simulated({
+    inputs: [{ attendance_id: 'ATT-1' }],
+    dbState: dbRetry,
+    env: { WHATSAPP_DRY_RUN: 'false', WHATSAPP_PROVIDER: 'waha', WAHA_BASE_URL: 'http://waha:3000', WHATSAPP_MAX_RETRIES: '2' },
+  });
+  assert.strictEqual(rExhausted.gatewayCalls.length, 0);
+  assert.strictEqual(rExhausted.summary.retry_exhausted, 1);
+  assert.strictEqual(rExhausted.summary.outcomes[0].outcome, 'RETRY_EXHAUSTED');
+
+  // Failed dispatch with remaining retries (< max_retries) succeeds on retry and sets parent_alert_sent=true
+  const dbRetryOk = makeWf2Db();
+  runWf2Simulated({
+    inputs: [{ attendance_id: 'ATT-1' }],
+    dbState: dbRetryOk,
+    env: { WHATSAPP_DRY_RUN: 'false', WHATSAPP_PROVIDER: 'waha', WAHA_BASE_URL: 'http://waha:3000', WHATSAPP_MAX_RETRIES: '3' },
+    gatewayHandler: () => { throw new Error('temporary network error'); },
+  });
+  assert.strictEqual(dbRetryOk.whatsappDispatch[0].delivery_status, 'failed');
+  assert.strictEqual(dbRetryOk.attendanceLogs[0].parent_alert_sent, false);
+  const rRetryWin = runWf2Simulated({
+    inputs: [{ attendance_id: 'ATT-1' }],
+    dbState: dbRetryOk,
+    env: { WHATSAPP_DRY_RUN: 'false', WHATSAPP_PROVIDER: 'waha', WAHA_BASE_URL: 'http://waha:3000', WHATSAPP_MAX_RETRIES: '3' },
+    gatewayHandler: () => ({ id: 'waha_retry_ok_1' }),
+  });
+  assert.strictEqual(rRetryWin.gatewayCalls.length, 1);
+  assert.strictEqual(rRetryWin.summary.outcomes[0].outcome, 'SENT');
+  assert.strictEqual(rRetryWin.summary.outcomes[0].gateway_message_id, 'waha_retry_ok_1');
+  assert.strictEqual(dbRetryOk.whatsappDispatch[0].delivery_status, 'sent');
+  assert.strictEqual(dbRetryOk.whatsappDispatch[0].last_error, null);
+  assert.strictEqual(dbRetryOk.attendanceLogs[0].parent_alert_sent, true);
+
+  // Stage 2 WF2 Regression D: Active contact enforcement (missing contact, inactive contact, invalid phone vs active valid contact)
+  const dbContacts = {
+    attendanceLogs: [
+      { attendance_id: 'ATT-MISS', attendance_date: '2026-12-07', ia_number: 'IA9701', student_name: 'Missing Contact', subject_id: 10, effective_status: 'Absent', parent_alert_sent: false },
+      { attendance_id: 'ATT-INACT', attendance_date: '2026-12-07', ia_number: 'IA9702', student_name: 'Inactive Contact', subject_id: 10, effective_status: 'Absent', parent_alert_sent: false },
+      { attendance_id: 'ATT-OK', attendance_date: '2026-12-07', ia_number: 'IA9703', student_name: 'Active Contact', subject_id: 10, effective_status: 'Absent', parent_alert_sent: false },
+    ],
+    contacts: [
+      // IA9701 missing completely
+      { ia_number: 'IA9702', parent_phone: '9876543299', is_active: false },
+      { ia_number: 'IA9703', parent_phone: '9876543288', is_active: true },
+    ],
+    approvedLeaves: [],
+    whatsappDispatch: [],
+  };
+  const rContacts = runWf2Simulated({
+    inputs: [{ attendance_id: 'ATT-MISS' }, { attendance_id: 'ATT-INACT' }, { attendance_id: 'ATT-OK' }],
+    dbState: dbContacts,
+    env: { WHATSAPP_DRY_RUN: 'false', WHATSAPP_PROVIDER: 'waha', WAHA_BASE_URL: 'http://waha:3000' },
+    gatewayHandler: (item) => ({ id: `ok_${item.ia_number}` }),
+  });
+  assert.strictEqual(rContacts.gatewayCalls.length, 1);
+  assert.strictEqual(rContacts.gatewayCalls[0].ia_number, 'IA9703');
+  const byContactAtt = Object.fromEntries(rContacts.summary.outcomes.map((o) => [o.attendance_id, o]));
+  assert.strictEqual(byContactAtt['ATT-MISS'].outcome, 'MISSING_CONTACTS');
+  assert.strictEqual(byContactAtt['ATT-INACT'].outcome, 'INACTIVE_CONTACT');
+  assert.strictEqual(byContactAtt['ATT-OK'].outcome, 'SENT');
+  assert.strictEqual(dbContacts.attendanceLogs.find((l) => l.attendance_id === 'ATT-OK').parent_alert_sent, true);
+
+  // Stage 3 WF2 Regression E: Duplicate contact records (active+inactive, inactive+active, multiple inactive, tie-breaking)
+  // Inactive row listed BEFORE active row (both case/whitespace matches on IA9801) -> active MUST win!
+  const dbDupContacts = {
+    attendanceLogs: [
+      { attendance_id: 'ATT-DUP-1', attendance_date: '2026-12-07', ia_number: 'IA9801', student_name: 'Dup Active Second', subject_id: 10, effective_status: 'Absent', parent_alert_sent: false },
+      { attendance_id: 'ATT-DUP-2', attendance_date: '2026-12-07', ia_number: 'IA9802', student_name: 'Dup Active First', subject_id: 10, effective_status: 'Absent', parent_alert_sent: false },
+      { attendance_id: 'ATT-DUP-INACT', attendance_date: '2026-12-07', ia_number: 'IA9803', student_name: 'All Inactive', subject_id: 10, effective_status: 'Absent', parent_alert_sent: false },
+    ],
+    contacts: [
+      // IA9801: inactive comes first with newer updated_at, active comes second -> is_active DESC must choose active!
+      { ia_number: 'ia9801', parent_phone: '9000000099', is_active: false, updated_at: '2026-12-07T10:00:00Z', synced_at: '2026-12-07T10:00:00Z', created_at: '2026-12-01T00:00:00Z' },
+      { ia_number: 'IA9801', parent_phone: '9876541111', is_active: true, updated_at: '2026-12-06T10:00:00Z', synced_at: '2026-12-06T10:00:00Z', created_at: '2026-12-01T00:00:00Z' },
+      // IA9802: two active duplicates -> non-empty phone and newer updated_at win deterministically
+      { ia_number: 'ia9802', parent_phone: null, is_active: true, updated_at: '2026-12-07T10:00:00Z', synced_at: '2026-12-07T10:00:00Z', created_at: '2026-12-01T00:00:00Z' },
+      { ia_number: 'IA9802', parent_phone: '9876542222', is_active: true, updated_at: '2026-12-06T10:00:00Z', synced_at: '2026-12-06T10:00:00Z', created_at: '2026-12-01T00:00:00Z' },
+      // IA9803: multiple inactive rows only -> INACTIVE_CONTACT, zero sends
+      { ia_number: 'IA9803', parent_phone: '9876543333', is_active: false, updated_at: '2026-12-06T10:00:00Z', synced_at: '2026-12-06T10:00:00Z', created_at: '2026-12-01T00:00:00Z' },
+      { ia_number: 'ia9803', parent_phone: '9876543334', is_active: false, updated_at: '2026-12-07T10:00:00Z', synced_at: '2026-12-07T10:00:00Z', created_at: '2026-12-01T00:00:00Z' },
+    ],
+    approvedLeaves: [],
+    whatsappDispatch: [],
+  };
+  const rDupContacts = runWf2Simulated({
+    inputs: [{ attendance_id: 'ATT-DUP-1' }, { attendance_id: 'ATT-DUP-2' }, { attendance_id: 'ATT-DUP-INACT' }],
+    dbState: dbDupContacts,
+    env: { WHATSAPP_DRY_RUN: 'false', WHATSAPP_PROVIDER: 'waha', WAHA_BASE_URL: 'http://waha:3000' },
+    gatewayHandler: (item) => ({ id: `dup_${item.ia_number}` }),
+  });
+  assert.strictEqual(rDupContacts.gatewayCalls.length, 2);
+  assert.strictEqual(rDupContacts.gatewayCalls[0].body.chatId, '919876541111@c.us');
+  assert.strictEqual(rDupContacts.gatewayCalls[1].body.chatId, '919876542222@c.us');
+  const byDupAtt = Object.fromEntries(rDupContacts.summary.outcomes.map((o) => [o.attendance_id, o]));
+  assert.strictEqual(byDupAtt['ATT-DUP-1'].outcome, 'SENT');
+  assert.strictEqual(byDupAtt['ATT-DUP-2'].outcome, 'SENT');
+  assert.strictEqual(byDupAtt['ATT-DUP-INACT'].outcome, 'INACTIVE_CONTACT');
+  assert.strictEqual(dbDupContacts.attendanceLogs[2].parent_alert_sent, false);
+
+  // Stage 3 WF2 Regression F: Exact gateway attempt bound (WHATSAPP_MAX_RETRIES=1 -> strictly 1 call max; WHATSAPP_MAX_RETRIES=3 -> strictly 3 calls max)
+  for (const limit of [1, 3]) {
+    const dbCap = makeWf2Db();
+    let totalWahaCalls = 0;
+    for (let run = 1; run <= limit + 2; run++) {
+      const rRun = runWf2Simulated({
+        inputs: [{ attendance_id: 'ATT-1' }],
+        dbState: dbCap,
+        env: { WHATSAPP_DRY_RUN: 'false', WHATSAPP_PROVIDER: 'waha', WAHA_BASE_URL: 'http://waha:3000', WHATSAPP_MAX_RETRIES: String(limit) },
+        gatewayHandler: () => { throw new Error(`Failure #${run}`); },
+      });
+      totalWahaCalls += rRun.gatewayCalls.length;
+      if (run <= limit) {
+        assert.strictEqual(rRun.gatewayCalls.length, 1);
+        assert.strictEqual(rRun.summary.outcomes[0].outcome, 'GATEWAY_FAILED');
+      } else {
+        assert.strictEqual(rRun.gatewayCalls.length, 0);
+        assert.strictEqual(rRun.summary.outcomes[0].outcome, 'RETRY_EXHAUSTED');
+      }
+    }
+    assert.strictEqual(totalWahaCalls, limit, `Gateway attempts must not exceed configured limit=${limit}`);
+  }
+
+  // Stage 3 WF2 Regression G: Attendance update failure vs honest reporting + safe reconciliation without resending WhatsApp
+  const dbAttFail = makeWf2Db();
+  const rAttFail = runWf2Simulated({
+    inputs: [{ attendance_id: 'ATT-1' }, { attendance_id: 'ATT-2' }],
+    dbState: dbAttFail,
+    env: { WHATSAPP_DRY_RUN: 'false', WHATSAPP_PROVIDER: 'waha', WAHA_BASE_URL: 'http://waha:3000' },
+    gatewayHandler: (item) => ({ id: `sent_${item.ia_number}` }),
+    forceAttUpdateError: (attId) =>
+      attId === 'ATT-1'
+        ? 'PG connection lost postgres://user:secret@host/db for +919876543210 "x-api-key":"leak-key"'
+        : null,
+  });
+  // Both WhatsApp messages succeeded; ATT-1 attendance update failed while ATT-2 succeeded
+  assert.strictEqual(rAttFail.gatewayCalls.length, 2);
+  assert.strictEqual(rAttFail.summary.status, 'completed_with_failures');
+  assert.strictEqual(rAttFail.summary.sent, 2, 'Both WhatsApp deliveries succeeded');
+  assert.strictEqual(rAttFail.summary.attendance_update_failed, 1);
+  assert.strictEqual(rAttFail.summary.failed, 1);
+  const oAtt1 = rAttFail.summary.outcomes.find((o) => o.attendance_id === 'ATT-1');
+  const oAtt2 = rAttFail.summary.outcomes.find((o) => o.attendance_id === 'ATT-2');
+  assert.strictEqual(oAtt1.outcome, 'SENT_ATTENDANCE_UPDATE_FAILED');
+  assert.strictEqual(oAtt1.delivery_status, 'sent', 'Dispatch must remain sent when only attendance_log update fails');
+  assert.strictEqual(oAtt1.whatsapp_sent, true);
+  assert.strictEqual(oAtt1.parent_alert_sent, false);
+  assert.strictEqual(oAtt1.attendance_update_failed, true);
+  assert.strictEqual(oAtt1.attendance_id, 'ATT-1');
+  assert.strictEqual(oAtt1.ia_number, 'IA9601');
+  assert.ok(oAtt1.error.includes('ATT-1') && oAtt1.error.includes('IA9601'));
+  assert.ok(!JSON.stringify(rAttFail.summary).includes('9876543210'));
+  assert.ok(!JSON.stringify(rAttFail.summary).includes('leak-key'));
+  assert.ok(!JSON.stringify(rAttFail.summary).includes('user:secret'));
+  assert.strictEqual(oAtt2.outcome, 'SENT');
+  assert.strictEqual(oAtt2.parent_alert_sent, true);
+  assert.strictEqual(dbAttFail.whatsappDispatch.find((d) => d.ia_number === 'IA9601').delivery_status, 'sent');
+  assert.strictEqual(dbAttFail.attendanceLogs.find((l) => l.attendance_id === 'ATT-1').parent_alert_sent, false);
+  assert.strictEqual(dbAttFail.attendanceLogs.find((l) => l.attendance_id === 'ATT-2').parent_alert_sent, true);
+
+  // Re-running WF2 reconciles ATT-1.parent_alert_sent=true safely WITHOUT calling WAHA for ATT-1 or ATT-2!
+  const rReconcile = runWf2Simulated({
+    inputs: [{ attendance_id: 'ATT-1' }, { attendance_id: 'ATT-2' }],
+    dbState: dbAttFail,
+    env: { WHATSAPP_DRY_RUN: 'false', WHATSAPP_PROVIDER: 'waha', WAHA_BASE_URL: 'http://waha:3000' },
+  });
+  assert.strictEqual(rReconcile.gatewayCalls.length, 0, 'Reconciliation must NEVER resend an already-delivered WhatsApp message');
+  assert.strictEqual(rReconcile.summary.status, 'completed');
+  assert.strictEqual(rReconcile.summary.sent, 0);
+  assert.strictEqual(rReconcile.summary.attendance_reconciled, 1);
+  assert.strictEqual(rReconcile.summary.duplicate_skipped, 1);
+  const recOut1 = rReconcile.summary.outcomes.find((o) => o.attendance_id === 'ATT-1');
+  const recOut2 = rReconcile.summary.outcomes.find((o) => o.attendance_id === 'ATT-2');
+  assert.strictEqual(recOut1.outcome, 'ATTENDANCE_RECONCILED');
+  assert.strictEqual(recOut1.whatsapp_sent, false);
+  assert.strictEqual(recOut1.reconciled, true);
+  assert.strictEqual(recOut1.parent_alert_sent, true);
+  assert.strictEqual(recOut2.outcome, 'DUPLICATE_SKIPPED');
+  assert.strictEqual(recOut2.parent_alert_sent, true);
+  assert.strictEqual(dbAttFail.attendanceLogs.find((l) => l.attendance_id === 'ATT-1').parent_alert_sent, true);
 });
 
 // WF4 Sunday Exam Marks Processing (Multi-Student, Validation, Board Normalization, Sheet Sync, WF5/WF7 Gating, Single Response)
@@ -6084,7 +6542,7 @@ runTest('WF7 re-test and remedial management enforces eligibility rules, idempot
 });
 
 // Stage 1 Regressions: IF v2.2 condition schemas, WF8 & core sanitization, and Post-Import Binding docs
-runTest('All 31 IF nodes across WF1-WF7 use n8n IfV2 (typeVersion 2.2) parameter schema without legacy conditions.boolean', () => {
+runTest('All 32 IF nodes across WF1-WF7 use n8n IfV2 (typeVersion 2.2) parameter schema without legacy conditions.boolean', () => {
   const wfFiles = [
     'wf1_attendance_submission.json',
     'wf2_absentee_whatsapp_notifications.json',
@@ -6127,7 +6585,7 @@ runTest('All 31 IF nodes across WF1-WF7 use n8n IfV2 (typeVersion 2.2) parameter
       );
     }
   }
-  assert.strictEqual(totalIfNodes, 31, 'Expected exactly 31 IF nodes across WF1-WF7');
+  assert.strictEqual(totalIfNodes, 32, 'Expected 32 IF nodes across WF1-WF7');
 });
 
 runTest('phase2_core.sanitizeTextAndContext redacts quoted/hyphenated secrets & Bearer/Basic auth while preserving ISO dates and IDs', () => {
