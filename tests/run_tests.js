@@ -4988,9 +4988,10 @@ runTest('WF5 PDF scorecard generation processes multi-student batches, reassocia
   const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
   const compileNodeFn = (nodeId) => {
     const source = byId[nodeId].parameters.jsCode;
-    // n8n Code nodes run in an async wrapper and support top-level await.
-    new AsyncFunction('$input', '$env', '
-
+    new AsyncFunction('$input', '$env', '$', 'require', "'use strict';\\n" + source);
+    const simulated = source.replace("await this.helpers.getBinaryDataBuffer(i, 'scorecard_pdf')", "Buffer.from(gotenbergOut[i].binary.scorecard_pdf.data, 'base64')");
+    return new Function('$input', '$env', '$', 'require', "'use strict';\\n" + simulated);
+  };
   const runWf5Simulated = ({
     inputs,
     dbExamRows = [],
@@ -5542,16 +5543,10 @@ runTest('WF6 WhatsApp scorecard dispatch preserves binaries, processes multi-stu
   const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
   const compileNodeFn = (nodeId) => {
     const source = byId[nodeId].parameters.jsCode;
-    // n8n Code nodes support top-level await; validate using an async function body.
-    new AsyncFunction('$input', '$env', '$', `'use strict';\n${source}`);
-    // The offline simulator substitutes a synchronous binary helper for deterministic tests only.
-    const simulated = source.replace(
-      "await this.helpers.getBinaryDataBuffer(idx, 'scorecard_pdf')",
-      "Buffer.from(item.binary.scorecard_pdf.data, 'base64')"
-    );
-    return new Function('$input', '$env', '$', `'use strict';\n${simulated}`);
+    new AsyncFunction('$input', '$env', '$', "'use strict';\\n" + source);
+    const simulated = source.replace("await this.helpers.getBinaryDataBuffer(idx, 'scorecard_pdf')", "Buffer.from(item.binary.scorecard_pdf.data, 'base64')");
+    return new Function('$input', '$env', '$', "'use strict';\\n" + simulated);
   };
-
   const makeWf6Db = () => ({
     contacts: [
       { ia_number: 'IA9901', parent_phone: '+91 90000-00101', student_phone: '09000000102' },
