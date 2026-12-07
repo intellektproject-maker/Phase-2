@@ -5234,7 +5234,7 @@ runTest('WF5 PDF scorecard generation processes multi-student batches, reassocia
     '%PDF-PDF::SUN-WF5-01::IA9801'
   );
   assert.strictEqual(res1.outcomes.length, 1);
-  assert.strictEqual(res1.outcomes[0].outcome, 'SENT_TO_WF6');
+  assert.strictEqual(res1.outcomes[0].outcome, 'SENT');
   assert.strictEqual(res1.outcomes[0].error, undefined);
 
   // 2. Multiple students + absent excluded + correct 1:1 student-to-PDF association
@@ -5318,7 +5318,7 @@ runTest('WF5 PDF scorecard generation processes multi-student batches, reassocia
   });
   assert.deepStrictEqual(resDbFail.wf6Calls.map((c) => c.json.ia_number), ['IA9801']);
   const byIaDb = Object.fromEntries(resDbFail.outcomes.map((o) => [o.ia_number, o]));
-  assert.strictEqual(byIaDb.IA9801.outcome, 'SENT_TO_WF6');
+  assert.strictEqual(byIaDb.IA9801.outcome, 'SENT');
   assert.strictEqual(byIaDb.IA9802.outcome, 'DB_UPDATE_FAILED');
   assert.strictEqual(byIaDb.IA9802.pdf_generated, false);
   assert.strictEqual(byIaDb.IA9803.outcome, 'DB_UPDATE_FAILED');
@@ -5410,7 +5410,7 @@ runTest('WF5 PDF scorecard generation processes multi-student batches, reassocia
   assert.strictEqual(wf6ByIa.IA9801.outcome, 'WF6_DISPATCH_FAILED');
   assert.strictEqual(wf6ByIa.IA9801.sent_to_wf6, false);
   assert.ok(wf6ByIa.IA9801.error.includes('WF6 WAHA dispatch failed'));
-  assert.strictEqual(wf6ByIa.IA9802.outcome, 'SENT_TO_WF6');
+  assert.strictEqual(wf6ByIa.IA9802.outcome, 'SENT');
   assert.strictEqual(wf6ByIa.IA9802.sent_to_wf6, true);
   assert.strictEqual(wf6ByIa.IA9802.error, undefined);
 });
