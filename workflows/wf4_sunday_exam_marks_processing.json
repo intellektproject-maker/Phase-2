@@ -3,7 +3,7 @@
   "nodes": [
     {
       "parameters": {
-        "content": "## WF4: Sunday Examination Marks Processing\n- Auth: X-Webhook-Secret\n- Separates Absent (RETEST_REQUIRED) from Zero Score (REMEDIAL_CLASS)\n- Standard Competition Ranking (1, 1, 3) within Class + Normalized Board + Subject + Test\n- Excludes absent students from batch_average\n- Calculates 3-exam trend from prior phase2_exam_results\n- Stores in Postgres phase2_exam_results + retryable sync to Exam_Tracker sheet\n- Routes present -> WF5/WF6, absent or <50% -> WF7",
+        "content": "## WF4: Sunday Examination Marks Processing\n- Auth: X-Webhook-Secret\n- Reads authoritative remedial_threshold_pct from phase2_config.exam_policy (fail-closed if missing/invalid/unavailable)\n- Separates Absent (RETEST_REQUIRED) from Zero Score (REMEDIAL_CLASS)\n- Standard Competition Ranking (1, 1, 3) within Class + Normalized Board + Subject + Test\n- Excludes absent students from batch_average\n- Calculates 3-exam trend from prior phase2_exam_results\n- Stores in Postgres phase2_exam_results + retryable sync to Exam_Tracker sheet\n- Routes present -> WF5/WF6, absent or < configured remedial_threshold_pct -> WF7",
         "height": 240,
         "width": 460
       },
@@ -84,13 +84,34 @@
     },
     {
       "parameters": {
-        "jsCode": "const body = $input.first().json.body;\nconst isValidCalendarDate = (str) => {\n  if (!/^\\d{4}-\\d{2}-\\d{2}$/.test(str)) return false;\n  const [y, m, d] = str.split('-').map(Number);\n  const dt = new Date(Date.UTC(y, m - 1, d));\n  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;\n};\nconst cleanRequiredToken = (val) => {\n  if (val === null || val === undefined || typeof val === 'object') return '';\n  const s = String(val).trim();\n  if (!s || s.toLowerCase() === 'undefined' || s.toLowerCase() === 'null') return '';\n  return s;\n};\nconst invalidPayload = (msg) => [{\n  json: {\n    _request_valid: false,\n    _http_status: 400,\n    body: {\n      status: 'validation_error',\n      error: msg,\n      summary: { total: 0, inserted: 0, skipped_duplicate: 0, validation_errors: 1, side_effect_warnings: 0 },\n      results: []\n    }\n  }\n}];\n\nif (!body || typeof body !== 'object' || Array.isArray(body)) {\n  return invalidPayload('Validation failed: request body must be a JSON object');\n}\nconst testId = cleanRequiredToken(body.test_id);\nconst examDate = cleanRequiredToken(body.exam_date);\nconst className = cleanRequiredToken(body.class);\nconst rawBoard = cleanRequiredToken(body.board);\nconst subjectName = cleanRequiredToken(body.subject);\nconst examSourceType = cleanRequiredToken(body.exam_source_type) || 'phase2_independent';\nif (!testId || !isValidCalendarDate(examDate) || !className || !rawBoard || !subjectName) {\n  return invalidPayload('Validation failed: test_id, valid calendar exam_date (YYYY-MM-DD), class, board, and subject are required');\n}\nif (!['phase2_independent', 'geniecampus_test'].includes(examSourceType)) {\n  return invalidPayload(`Validation failed: unsupported exam_source_type '${examSourceType}'`);\n}\nconst maxMarks = Number(body.max_marks);\nif (!Number.isFinite(maxMarks) || maxMarks <= 0) {\n  return invalidPayload('Validation failed: max_marks must be a positive number');\n}\nif (!Array.isArray(body.records) || body.records.length === 0) {\n  return invalidPayload('Validation failed: records must be a non-empty array');\n}\n\nconst boardMap = { cbse: 'CBSE', icse: 'ICSE', isc: 'ISC', 'state board': 'State Board', stateboard: 'State Board', state: 'State Board' };\nconst collapsedBoard = rawBoard.replace(/\\s+/g, ' ');\nconst normBoard = boardMap[collapsedBoard.toLowerCase()] || collapsedBoard;\n\nconst rows = [];\nfor (let idx = 0; idx < body.records.length; idx++) {\n  const r = body.records[idx] || {};\n  const ia = cleanRequiredToken(r.ia_number).toUpperCase();\n  if (!ia) {\n    return invalidPayload(`Validation failed at record[${idx}]: ia_number is required`);\n  }\n  const rawMarks = r.marks_obtained;\n  const rawMarksStr = typeof rawMarks === 'string' ? rawMarks.trim() : '';\n  const marksIsA = rawMarksStr.toUpperCase() === 'A';\n  const explicitAbsentTrue = r.is_absent === true || (typeof r.is_absent === 'string' && r.is_absent.trim().toLowerCase() === 'true');\n  const explicitAbsentFalse = r.is_absent === false || (typeof r.is_absent === 'string' && r.is_absent.trim().toLowerCase() === 'false');\n  if (explicitAbsentFalse && marksIsA) {\n    return invalidPayload(`Validation failed for ${ia}: contradictory is_absent=false with marks_obtained='A'`);\n  }\n  if (explicitAbsentTrue && rawMarks !== null && rawMarks !== undefined && String(rawMarks).trim() !== '' && !marksIsA) {\n    return invalidPayload(`Validation failed for ${ia}: absent student cannot have numeric marks_obtained`);\n  }\n  const isAbsent = explicitAbsentTrue || marksIsA;\n  let marks = null;\n  let pct = null;\n  let flag = 'RETEST_REQUIRED';\n  if (!isAbsent) {\n    if (rawMarks === null || rawMarks === undefined || String(rawMarks).trim() === '') {\n      return invalidPayload(`Validation failed for ${ia}: marks_obtained is required for present student`);\n    }\n    marks = Number(rawMarks);\n    if (!Number.isFinite(marks) || marks < 0 || marks > maxMarks) {\n      return invalidPayload(`Validation failed for ${ia}: marks_obtained must be between 0 and ${maxMarks}`);\n    }\n    pct = Number(((marks / maxMarks) * 100).toFixed(2));\n    flag = pct < 50 ? 'REMEDIAL_CLASS' : 'NONE';\n  }\n  rows.push({\n    _request_valid: true,\n    exam_source_type: examSourceType,\n    test_id: testId,\n    exam_date: examDate,\n    ia_number: ia,\n    student_name: String(r.student_name ?? '').trim(),\n    class_name: className,\n    raw_board: rawBoard,\n    normalized_board: normBoard,\n    subject_name: subjectName,\n    subject_topic: String(body.subject_topic ?? '').trim(),\n    marks_obtained: marks,\n    max_marks: maxMarks,\n    is_absent: isAbsent,\n    percentage: pct,\n    remedial_flag: flag\n  });\n}\nconst present = rows.filter((x) => !x.is_absent);\nconst avg = present.length ? Number((present.reduce((s, x) => s + x.percentage, 0) / present.length).toFixed(2)) : null;\npresent.sort((a, b) => b.marks_obtained - a.marks_obtained);\nlet lastMarks = null;\nlet lastRank = 0;\npresent.forEach((r, idx) => {\n  if (lastMarks === null || r.marks_obtained !== lastMarks) {\n    lastRank = idx + 1;\n    lastMarks = r.marks_obtained;\n  }\n  r.batch_rank = lastRank;\n});\nreturn rows.map((r) => ({ json: { ...r, batch_average: avg, batch_rank: r.is_absent ? null : r.batch_rank } }));"
+        "operation": "executeQuery",
+        "query": "WITH ep AS (\n  SELECT config_value, TRUE AS ep_found\n  FROM phase2_config WHERE config_key = 'exam_policy' LIMIT 1\n)\nSELECT\n  COALESCE(ep.ep_found, FALSE) AS policy_configured,\n  ep.config_value AS raw_exam_policy\nFROM (SELECT 1) AS driver\nLEFT JOIN ep ON TRUE;",
+        "options": {}
+      },
+      "id": "wf4-load-policy",
+      "name": "Fetch Authoritative Exam Policy",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [660, 300],
+      "executeOnce": true,
+      "continueOnFail": true,
+      "alwaysOutputData": true,
+      "credentials": {
+        "postgres": {
+          "id": "POSTGRES_PHASE2_CREDENTIAL",
+          "name": "Intellekt Testing Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const policyRows = $input.all();\nconst policyRow = policyRows[0]?.json || null;\nconst body = $('Verify Webhook Secret').first()?.json?.body;\n\nconst sanitizeErr = (raw) => String(raw || 'Policy unavailable')\n  .replace(/postgres(?:ql)?:\\/\\/[^\\s'\"]+/gi, '[REDACTED_DB_URL]')\n  .replace(/((?:[\"']?)[A-Za-z0-9_-]*(?:password|secret|token|api[_-]?key)[A-Za-z0-9_-]*(?:[\"']?)\\s*[:=]\\s*)([\"']?)[^\\s,;\"'}\\]]+\\2/gi, '$1[REDACTED]')\n  .slice(0, 500);\n\nconst policyErrorResponse = (msg) => [{\n  json: {\n    _request_valid: false,\n    _http_status: 500,\n    body: {\n      status: 'policy_configuration_error',\n      error: msg,\n      summary: { total: 0, inserted: 0, skipped_duplicate: 0, validation_errors: 0, side_effect_warnings: 0 },\n      results: []\n    }\n  }\n}];\n\nif (!policyRow || Object.keys(policyRow).length === 0) {\n  return policyErrorResponse('Authoritative phase2_config.exam_policy unavailable (empty policy query result)');\n}\nif (policyRow.error) {\n  return policyErrorResponse(`Authoritative phase2_config.exam_policy unavailable: ${sanitizeErr(policyRow.error.message || policyRow.error)}`);\n}\nif (policyRow.policy_configured !== true) {\n  return policyErrorResponse('Missing phase2_config.exam_policy configuration row (refusing to assume default threshold)');\n}\n\nlet rawPolicy = policyRow.raw_exam_policy;\nif (typeof rawPolicy === 'string') {\n  try {\n    rawPolicy = JSON.parse(rawPolicy);\n  } catch (_) {\n    rawPolicy = null;\n  }\n}\nif (!rawPolicy || typeof rawPolicy !== 'object' || Array.isArray(rawPolicy)) {\n  return policyErrorResponse('Invalid phase2_config.exam_policy: expected JSON object');\n}\nconst rawThresh = rawPolicy.remedial_threshold_pct;\nconst isPresentScalar = (typeof rawThresh === 'number' || (typeof rawThresh === 'string' && rawThresh.trim() !== ''));\nconst thresholdPct = isPresentScalar ? Number(rawThresh) : NaN;\nif (!Number.isFinite(thresholdPct) || thresholdPct <= 0 || thresholdPct > 100) {\n  return policyErrorResponse(`Invalid phase2_config.exam_policy.remedial_threshold_pct (${String(rawThresh)}); must be a finite number in (0, 100]`);\n}\n\nconst isValidCalendarDate = (str) => {\n  if (!/^\\d{4}-\\d{2}-\\d{2}$/.test(str)) return false;\n  const [y, m, d] = str.split('-').map(Number);\n  const dt = new Date(Date.UTC(y, m - 1, d));\n  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;\n};\nconst cleanRequiredToken = (val) => {\n  if (val === null || val === undefined || typeof val === 'object') return '';\n  const s = String(val).trim();\n  if (!s || s.toLowerCase() === 'undefined' || s.toLowerCase() === 'null') return '';\n  return s;\n};\nconst invalidPayload = (msg) => [{\n  json: {\n    _request_valid: false,\n    _http_status: 400,\n    body: {\n      status: 'validation_error',\n      error: msg,\n      summary: { total: 0, inserted: 0, skipped_duplicate: 0, validation_errors: 1, side_effect_warnings: 0 },\n      results: []\n    }\n  }\n}];\n\nif (!body || typeof body !== 'object' || Array.isArray(body)) {\n  return invalidPayload('Validation failed: request body must be a JSON object');\n}\nconst testId = cleanRequiredToken(body.test_id);\nconst examDate = cleanRequiredToken(body.exam_date);\nconst className = cleanRequiredToken(body.class);\nconst rawBoard = cleanRequiredToken(body.board);\nconst subjectName = cleanRequiredToken(body.subject);\nconst examSourceType = cleanRequiredToken(body.exam_source_type) || 'phase2_independent';\nif (!testId || !isValidCalendarDate(examDate) || !className || !rawBoard || !subjectName) {\n  return invalidPayload('Validation failed: test_id, valid calendar exam_date (YYYY-MM-DD), class, board, and subject are required');\n}\nif (!['phase2_independent', 'geniecampus_test'].includes(examSourceType)) {\n  return invalidPayload(`Validation failed: unsupported exam_source_type '${examSourceType}'`);\n}\nconst maxMarks = Number(body.max_marks);\nif (!Number.isFinite(maxMarks) || maxMarks <= 0) {\n  return invalidPayload('Validation failed: max_marks must be a positive number');\n}\nif (!Array.isArray(body.records) || body.records.length === 0) {\n  return invalidPayload('Validation failed: records must be a non-empty array');\n}\n\nconst boardMap = { cbse: 'CBSE', icse: 'ICSE', isc: 'ISC', 'state board': 'State Board', stateboard: 'State Board', state: 'State Board' };\nconst collapsedBoard = rawBoard.replace(/\\s+/g, ' ');\nconst normBoard = boardMap[collapsedBoard.toLowerCase()] || collapsedBoard;\n\nconst rows = [];\nfor (let idx = 0; idx < body.records.length; idx++) {\n  const r = body.records[idx] || {};\n  const ia = cleanRequiredToken(r.ia_number).toUpperCase();\n  if (!ia) {\n    return invalidPayload(`Validation failed at record[${idx}]: ia_number is required`);\n  }\n  const rawMarks = r.marks_obtained;\n  const rawMarksStr = typeof rawMarks === 'string' ? rawMarks.trim() : '';\n  const marksIsA = rawMarksStr.toUpperCase() === 'A';\n  const explicitAbsentTrue = r.is_absent === true || (typeof r.is_absent === 'string' && r.is_absent.trim().toLowerCase() === 'true');\n  const explicitAbsentFalse = r.is_absent === false || (typeof r.is_absent === 'string' && r.is_absent.trim().toLowerCase() === 'false');\n  if (explicitAbsentFalse && marksIsA) {\n    return invalidPayload(`Validation failed for ${ia}: contradictory is_absent=false with marks_obtained='A'`);\n  }\n  if (explicitAbsentTrue && rawMarks !== null && rawMarks !== undefined && String(rawMarks).trim() !== '' && !marksIsA) {\n    return invalidPayload(`Validation failed for ${ia}: absent student cannot have numeric marks_obtained`);\n  }\n  const isAbsent = explicitAbsentTrue || marksIsA;\n  let marks = null;\n  let pct = null;\n  let flag = 'RETEST_REQUIRED';\n  if (!isAbsent) {\n    if (rawMarks === null || rawMarks === undefined || String(rawMarks).trim() === '') {\n      return invalidPayload(`Validation failed for ${ia}: marks_obtained is required for present student`);\n    }\n    marks = Number(rawMarks);\n    if (!Number.isFinite(marks) || marks < 0 || marks > maxMarks) {\n      return invalidPayload(`Validation failed for ${ia}: marks_obtained must be between 0 and ${maxMarks}`);\n    }\n    pct = Number(((marks / maxMarks) * 100).toFixed(2));\n    flag = pct < thresholdPct ? 'REMEDIAL_CLASS' : 'NONE';\n  }\n  rows.push({\n    _request_valid: true,\n    policy_threshold: thresholdPct,\n    exam_source_type: examSourceType,\n    test_id: testId,\n    exam_date: examDate,\n    ia_number: ia,\n    student_name: String(r.student_name ?? '').trim(),\n    class_name: className,\n    raw_board: rawBoard,\n    normalized_board: normBoard,\n    subject_name: subjectName,\n    subject_topic: String(body.subject_topic ?? '').trim(),\n    marks_obtained: marks,\n    max_marks: maxMarks,\n    is_absent: isAbsent,\n    percentage: pct,\n    remedial_flag: flag\n  });\n}\nconst present = rows.filter((x) => !x.is_absent);\nconst avg = present.length ? Number((present.reduce((s, x) => s + x.percentage, 0) / present.length).toFixed(2)) : null;\npresent.sort((a, b) => b.marks_obtained - a.marks_obtained);\nlet lastMarks = null;\nlet lastRank = 0;\npresent.forEach((r, idx) => {\n  if (lastMarks === null || r.marks_obtained !== lastMarks) {\n    lastRank = idx + 1;\n    lastMarks = r.marks_obtained;\n  }\n  r.batch_rank = lastRank;\n});\nreturn rows.map((r) => ({ json: { ...r, batch_average: avg, batch_rank: r.is_absent ? null : r.batch_rank } }));"
       },
       "id": "wf4-compute",
       "name": "Validate, Rank (1,1,3) & Compute Batch Avg",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [760, 300]
+      "position": [800, 300]
     },
     {
       "parameters": {
@@ -458,6 +479,51 @@
     },
     {
       "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "wf4-policy-err-if-cond-1",
+              "leftValue": "={{ $json._http_status === 500 }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "wf4-policy-err-if",
+      "name": "Is Policy Configuration Error?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [940, 500]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json.body) }}",
+        "options": {
+          "responseCode": 500
+        }
+      },
+      "id": "wf4-500",
+      "name": "Respond 500 Policy Configuration Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1140, 560]
+    },
+    {
+      "parameters": {
         "respondWith": "json",
         "responseBody": "={{ JSON.stringify($json.body) }}",
         "options": {
@@ -480,9 +546,12 @@
     },
     "Is Authorized?": {
       "main": [
-        [{ "node": "Validate, Rank (1,1,3) & Compute Batch Avg", "type": "main", "index": 0 }],
+        [{ "node": "Fetch Authoritative Exam Policy", "type": "main", "index": 0 }],
         [{ "node": "Respond 401 Unauthorized", "type": "main", "index": 0 }]
       ]
+    },
+    "Fetch Authoritative Exam Policy": {
+      "main": [[{ "node": "Validate, Rank (1,1,3) & Compute Batch Avg", "type": "main", "index": 0 }]]
     },
     "Validate, Rank (1,1,3) & Compute Batch Avg": {
       "main": [[{ "node": "Is Payload Valid?", "type": "main", "index": 0 }]]
@@ -490,6 +559,12 @@
     "Is Payload Valid?": {
       "main": [
         [{ "node": "Insert Idempotent Exam Result + 3-Exam Trend", "type": "main", "index": 0 }],
+        [{ "node": "Is Policy Configuration Error?", "type": "main", "index": 0 }]
+      ]
+    },
+    "Is Policy Configuration Error?": {
+      "main": [
+        [{ "node": "Respond 500 Policy Configuration Error", "type": "main", "index": 0 }],
         [{ "node": "Respond 400 Validation Error", "type": "main", "index": 0 }]
       ]
     },

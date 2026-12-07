@@ -3875,11 +3875,17 @@ runTest('WF4 Sunday exam processing handles multi-student batches, validation, S
   const wf4Raw = fs.readFileSync(path.join(ROOT, 'workflows', 'wf4_sunday_exam_marks_processing.json'), 'utf8');
   const wf4 = parseStrictJsonNoDups(wf4Raw, 'wf4_sunday_exam_marks_processing.json');
   const byId = Object.fromEntries(wf4.nodes.map((n) => [n.id, n]));
-  // Confirm effective wf4-compute code retains cleanRequiredToken, absent contradiction guards, and 0-vs-absent logic
+  // Confirm effective wf4-compute code retains cleanRequiredToken, absent contradiction guards, dynamic thresholdPct, and 0-vs-absent logic
   assert.ok(byId['wf4-compute'].parameters.jsCode.includes('cleanRequiredToken'));
   assert.ok(byId['wf4-compute'].parameters.jsCode.includes('explicitAbsentTrue'));
   assert.ok(byId['wf4-compute'].parameters.jsCode.includes("String(rawMarks).trim() !== '' && !marksIsA"));
-  assert.ok(byId['wf4-compute'].parameters.jsCode.includes("flag = pct < 50 ? 'REMEDIAL_CLASS' : 'NONE';"));
+  assert.ok(byId['wf4-compute'].parameters.jsCode.includes("flag = pct < thresholdPct ? 'REMEDIAL_CLASS' : 'NONE';"));
+  assert.ok(!byId['wf4-compute'].parameters.jsCode.includes('pct < 50'), 'WF4 must not hardcode a 50% remedial threshold');
+  assert.strictEqual(byId['wf4-load-policy'].type, 'n8n-nodes-base.postgres');
+  assert.strictEqual(byId['wf4-load-policy'].executeOnce, true);
+  assert.strictEqual(byId['wf4-load-policy'].continueOnFail, true);
+  assert.strictEqual(byId['wf4-load-policy'].alwaysOutputData, true);
+  assert.ok(byId['wf4-load-policy'].parameters.query.includes("config_key = 'exam_policy'"));
 
   // Static safety, topology & SQL placeholder assertions on WF4 workflow graph & nodes
   assert.strictEqual(wf4.settings.errorWorkflow, 'WF8_ERROR_HANDLING_MONITORING');
@@ -3889,9 +3895,11 @@ runTest('WF4 Sunday exam processing handles multi-student batches, validation, S
   const expectedWf4Connections = {
     'Webhook Sunday Marks Uploaded': [['Verify Webhook Secret']],
     'Verify Webhook Secret': [['Is Authorized?']],
-    'Is Authorized?': [['Validate, Rank (1,1,3) & Compute Batch Avg'], ['Respond 401 Unauthorized']],
+    'Is Authorized?': [['Fetch Authoritative Exam Policy'], ['Respond 401 Unauthorized']],
+    'Fetch Authoritative Exam Policy': [['Validate, Rank (1,1,3) & Compute Batch Avg']],
     'Validate, Rank (1,1,3) & Compute Batch Avg': [['Is Payload Valid?']],
-    'Is Payload Valid?': [['Insert Idempotent Exam Result + 3-Exam Trend'], ['Respond 400 Validation Error']],
+    'Is Payload Valid?': [['Insert Idempotent Exam Result + 3-Exam Trend'], ['Is Policy Configuration Error?']],
+    'Is Policy Configuration Error?': [['Respond 500 Policy Configuration Error'], ['Respond 400 Validation Error']],
     'Insert Idempotent Exam Result + 3-Exam Trend': [['Build Exam Execution Envelope']],
     'Build Exam Execution Envelope': [['Has Inserted Exam Records?']],
     'Has Inserted Exam Records?': [['Expand Inserted Exam Records'], ['Aggregate Exam Webhook Response']],
@@ -3955,7 +3963,9 @@ runTest('WF4 Sunday exam processing handles multi-student batches, validation, S
   const compileNodeFn = (nodeId) =>
     new Function('$input', '$env', '$', `'use strict';\n${byId[nodeId].parameters.jsCode}`);
 
-  const makeWf4Db = () => ({
+  const makeWf4Db = ({ policyConfigured = true, rawExamPolicy = { remedial_threshold_pct: 50 } } = {}) => ({
+    policyConfigured,
+    rawExamPolicy,
     students: [
       { roll_no: 'IA9701', name: 'Aarav Rao' },
       { roll_no: 'IA9702', name: 'Diya Sen' },
@@ -4001,8 +4011,11 @@ runTest('WF4 Sunday exam processing handles multi-student batches, validation, S
     wf5Handler = (items) => items.map((r) => ({ ...r })),
     wf7Handler = (items) => items.map((r) => ({ ...r })),
     forcePgInsertError = false,
+    forcePolicyError = null,
   }) => {
     const state = {
+      'Verify Webhook Secret': [],
+      'Fetch Authoritative Exam Policy': [],
       'Build Exam Execution Envelope': [],
       'Expand Inserted Exam Records': [],
       'Record Exam Sheet Sync Result': [],
@@ -4031,6 +4044,7 @@ runTest('WF4 Sunday exam processing handles multi-student batches, validation, S
       env,
       makeDollar()
     );
+    state['Verify Webhook Secret'] = authOut.map((i) => i.json);
     if (!authOut[0].json._authorized) {
       return {
         httpStatus: 401,
@@ -4042,16 +4056,25 @@ runTest('WF4 Sunday exam processing handles multi-student batches, validation, S
       };
     }
 
-    // 2. wf4-compute -> wf4-valid-if
+    // 1b. wf4-load-policy (continueOnFail + alwaysOutputData + executeOnce)
+    const policyRows = forcePolicyError
+      ? [{ json: { error: { message: forcePolicyError } } }]
+      : dbState.policyConfigured === false
+      ? [{ json: { policy_configured: false, raw_exam_policy: null } }]
+      : [{ json: { policy_configured: true, raw_exam_policy: dbState.rawExamPolicy } }];
+    state['Fetch Authoritative Exam Policy'] = policyRows.map((p) => p.json);
+
+    // 2. wf4-compute -> wf4-valid-if -> wf4-policy-err-if
     const computeOut = compileNodeFn('wf4-compute')(
-      { first: () => authOut[0], all: () => authOut },
+      { first: () => policyRows[0], all: () => policyRows },
       env,
       makeDollar()
     );
     if (computeOut.length === 1 && computeOut[0].json._request_valid === false) {
+      const errStatus = computeOut[0].json._http_status === 500 ? 500 : 400;
       return {
-        httpStatus: 400,
-        responses: [{ statusCode: 400, body: computeOut[0].json.body }],
+        httpStatus: errStatus,
+        responses: [{ statusCode: errStatus, body: computeOut[0].json.body }],
         dbInsertCalls,
         sheetCalls,
         wf5Calls,
@@ -4578,6 +4601,361 @@ runTest('WF4 Sunday exam processing handles multi-student batches, validation, S
   assert.strictEqual(resWf5Fail.wf5Calls[0].exam_source_type, 'geniecampus_test');
   assert.strictEqual(resWf5Fail.wf5Calls[0].geniecampus_test_code, 'GC-TEST-2026-09-20');
   assert.strictEqual(resWf5Fail.wf5Calls[0].normalized_board, 'State Board');
+
+  // K. Missing / unavailable / invalid exam_policy fails closed with HTTP 500 and ZERO DB/sheet/WF5/WF7 calls (never assumes 50%)
+  for (const simOpts of [
+    { dbState: makeWf4Db({ policyConfigured: false }) },
+    { dbState: makeWf4Db(), forcePolicyError: 'Postgres ECONNREFUSED postgres://u:topsecret@host:5432/db' },
+    { dbState: makeWf4Db({ rawExamPolicy: { remedial_threshold_pct: null } }) },
+    { dbState: makeWf4Db({ rawExamPolicy: { remedial_threshold_pct: 150 } }) },
+  ]) {
+    const resPolErr = runWf4Simulated({
+      body: {
+        test_id: 'SUN-2026-09-27-POLERR',
+        exam_date: '2026-09-27',
+        class: '10',
+        board: 'CBSE',
+        subject: 'Physics',
+        max_marks: 100,
+        records: [{ ia_number: 'IA9701', marks_obtained: 55 }],
+      },
+      ...simOpts,
+    });
+    assert.strictEqual(resPolErr.httpStatus, 500);
+    assert.strictEqual(resPolErr.responses[0].body.status, 'policy_configuration_error');
+    assert.ok(!JSON.stringify(resPolErr.responses[0].body).includes('topsecret'));
+    assert.strictEqual(resPolErr.dbInsertCalls, 0);
+    assert.strictEqual(resPolErr.sheetCalls.length, 0);
+    assert.strictEqual(resPolErr.wf5Calls.length, 0);
+    assert.strictEqual(resPolErr.wf7Calls.length, 0);
+  }
+
+  // L. Full simulated WF4 execution uses DB policy threshold (60%) rather than hardcoded 50%
+  const dbPol60 = makeWf4Db({ rawExamPolicy: { remedial_threshold_pct: 60 } });
+  const resSim60 = runWf4Simulated({
+    body: {
+      test_id: 'SUN-2026-09-27-POL60',
+      exam_date: '2026-09-27',
+      class: '10',
+      board: 'CBSE',
+      subject: 'Physics',
+      max_marks: 100,
+      records: [
+        { ia_number: 'IA9701', marks_obtained: 55 },
+        { ia_number: 'IA9702', marks_obtained: 60 },
+      ],
+    },
+    dbState: dbPol60,
+  });
+  assert.strictEqual(resSim60.httpStatus, 200);
+  assert.deepStrictEqual(resSim60.wf7Calls.map((r) => [r.ia_number, r.remedial_flag]), [['IA9701', 'REMEDIAL_CLASS']]);
+});
+
+runTest('WF4 and WF7 share phase2_config.exam_policy remedial_threshold_pct consistently (40%, 50%, 60%, boundaries, WF4->WF7 handoff, and fail-safe errors)', () => {
+  const wf4 = JSON.parse(
+    fs.readFileSync(path.join(ROOT, 'workflows', 'wf4_sunday_exam_marks_processing.json'), 'utf8')
+  );
+  const wf7 = JSON.parse(
+    fs.readFileSync(path.join(ROOT, 'workflows', 'wf7_retest_and_remedial_management.json'), 'utf8')
+  );
+  const wf4ById = Object.fromEntries(wf4.nodes.map((n) => [n.id, n]));
+  const wf7ById = Object.fromEntries(wf7.nodes.map((n) => [n.id, n]));
+
+  const compileNodeFn = (nodeDef) => {
+    const fn = new Function('$input', '$env', '$', nodeDef.parameters.jsCode);
+    return (inputApi, envObj, dollarFn) => fn(inputApi, envObj, dollarFn);
+  };
+
+  const runWf4AndWf7Check = ({ thresholdPct, records, testId, wf7OverrideThreshold }) => {
+    const students = [
+      { roll_no: 'IA9801', name: 'Rohan Iyer' },
+      { roll_no: 'IA9802', name: 'Neha Verma' },
+      { roll_no: 'IA9803', name: 'Tara Kulkarni' },
+      { roll_no: 'IA9804', name: 'Siddharth Rao' },
+      { roll_no: 'IA9805', name: 'Ananya Joshi' },
+      { roll_no: 'IA9806', name: 'Vikram Menon' },
+    ];
+    const wf4DollarState = {
+      'Verify Webhook Secret': [{
+        _authorized: true,
+        headers: { 'x-webhook-secret': 'wf4-secret' },
+        body: {
+          test_id: testId,
+          exam_date: '2026-09-27',
+          class: '10',
+          board: 'CBSE',
+          subject: 'Mathematics',
+          subject_topic: 'Quadratic Equations',
+          max_marks: 100,
+          records,
+        },
+      }],
+    };
+    const policyOut = [{ json: { policy_configured: true, raw_exam_policy: { remedial_threshold_pct: thresholdPct } } }];
+    const wf4Out = compileNodeFn(wf4ById['wf4-compute'])(
+      { first: () => policyOut[0], all: () => policyOut },
+      { PHASE2_WEBHOOK_SECRET: 'wf4-secret' },
+      (name) => {
+        const list = (wf4DollarState[name] || []).map((json) => ({ json }));
+        return { first: () => list[0], all: () => list, item: list[0] };
+      }
+    );
+    assert.ok(wf4Out.every((i) => i.json._request_valid !== false), 'Valid batch must pass WF4 compute');
+
+    const dbRows = wf4Out.map((item, idx) => {
+      const r = item.json;
+      const stu = students.find((s) => s.roll_no === r.ia_number);
+      return {
+        outcome: stu ? 'INSERTED' : 'STUDENT_NOT_FOUND',
+        id: 8000 + idx + 1,
+        test_id: r.test_id,
+        exam_date: r.exam_date,
+        ia_number: r.ia_number,
+        student_name: stu ? stu.name : null,
+        class_name: r.class_name,
+        board: r.normalized_board,
+        raw_board: r.raw_board,
+        subject_name: r.subject_name,
+        subject_topic: r.subject_topic,
+        marks_obtained: r.marks_obtained,
+        max_marks: r.max_marks,
+        is_absent: r.is_absent,
+        percentage: r.percentage,
+        batch_rank: r.batch_rank,
+        batch_average: r.batch_average,
+        exam_source_type: r.exam_source_type,
+        geniecampus_test_code: r.geniecampus_test_code,
+        normalized_board: r.normalized_board,
+        remedial_flag: r.remedial_flag,
+        policy_threshold: r.policy_threshold,
+        prior_3_exam_avg: null,
+        exam_count_in_window: 1,
+      };
+    });
+
+    const wf4EnvOut = compileNodeFn(wf4ById['wf4-envelope'])(
+      { all: () => dbRows.map((json) => ({ json })) },
+      {},
+      () => ({ first: () => undefined, all: () => [] })
+    );
+    const insertedRows = wf4EnvOut[0].json.inserted_records;
+    const wf4NodeDollar = (name) => {
+      const list = (name === 'Expand Inserted Exam Records' ? insertedRows : []).map((json) => ({ json }));
+      return { first: () => list[0], all: () => list, item: list[0] };
+    };
+    const wf5Records = compileNodeFn(wf4ById['wf4-check-present'])(
+      { all: () => insertedRows.map((json) => ({ json })) },
+      {},
+      wf4NodeDollar
+    )[0].json.present_records;
+    const wf7Sent = compileNodeFn(wf4ById['wf4-check-remedial'])(
+      { all: () => insertedRows.map((json) => ({ json })) },
+      {},
+      wf4NodeDollar
+    )[0].json.remedial_records;
+
+    // Run WF7 input validator directly on ALL WF4-emitted remedial_records AND on ALL computed dbRows
+    const evalWf7Validate = (inputs, wf7Thresh) => {
+      const polRows = [{ json: { policy_configured: true, raw_exam_policy: { remedial_threshold_pct: wf7Thresh } } }];
+      const state = {
+        'Execute Workflow Trigger': inputs.map((json) => ({ json })),
+        'Fetch Authoritative Exam Policy': polRows,
+      };
+      return compileNodeFn(wf7ById['wf7-validate-inputs'])(
+        { first: () => polRows[0], all: () => polRows },
+        { WHATSAPP_DRY_RUN: 'true', WHATSAPP_PROVIDER: 'dry_run' },
+        (name) => {
+          const list = state[name] || [];
+          return { first: () => list[0], all: () => list };
+        }
+      )[0].json;
+    };
+
+    const wf7FromWf4Handoff = evalWf7Validate(wf7Sent, wf7OverrideThreshold ?? thresholdPct);
+    const wf7AllRowsCheck = evalWf7Validate(dbRows, wf7OverrideThreshold ?? thresholdPct);
+
+    return { wf4Rows: wf4Out.map((i) => i.json), dbRows, wf5Records, wf7Sent, wf7FromWf4Handoff, wf7AllRowsCheck };
+  };
+
+  // 1. Threshold 40% (boundary: 39.99 -> REMEDIAL_CLASS, 40 -> NONE, 0 -> REMEDIAL_CLASS, A -> RETEST_REQUIRED)
+  const r40 = runWf4AndWf7Check({
+    thresholdPct: 40,
+    testId: 'SUN-ALIGN-40',
+    records: [
+      { ia_number: 'IA9801', marks_obtained: 39.99 },
+      { ia_number: 'IA9802', marks_obtained: 40 },
+      { ia_number: 'IA9803', marks_obtained: 49.99 },
+      { ia_number: 'IA9804', marks_obtained: 0 },
+      { ia_number: 'IA9805', marks_obtained: 'A' },
+    ],
+  });
+  assert.deepStrictEqual(
+    r40.wf4Rows.map((r) => [r.ia_number, r.remedial_flag, r.batch_rank, r.policy_threshold]),
+    [
+      ['IA9801', 'REMEDIAL_CLASS', 3, 40],
+      ['IA9802', 'NONE', 2, 40],
+      ['IA9803', 'NONE', 1, 40],
+      ['IA9804', 'REMEDIAL_CLASS', 4, 40],
+      ['IA9805', 'RETEST_REQUIRED', null, 40],
+    ]
+  );
+  // Absent student must stay excluded from batch_average ((39.99 + 40 + 49.99 + 0) / 4 = 32.495 -> 32.5) and WF5
+  assert.strictEqual(r40.wf4Rows[0].batch_average, 32.5);
+  assert.deepStrictEqual(r40.wf5Records.map((r) => r.ia_number), ['IA9801', 'IA9802', 'IA9803', 'IA9804']);
+  assert.deepStrictEqual(r40.wf7Sent.map((r) => [r.ia_number, r.remedial_flag]), [
+    ['IA9801', 'REMEDIAL_CLASS'],
+    ['IA9804', 'REMEDIAL_CLASS'],
+    ['IA9805', 'RETEST_REQUIRED'],
+  ]);
+  assert.strictEqual(r40.wf7FromWf4Handoff.eligible_items.length, 3);
+  assert.deepStrictEqual(r40.wf7FromWf4Handoff.non_eligible_outcomes, []);
+  assert.deepStrictEqual(
+    r40.wf7AllRowsCheck.eligible_items.map((o) => [o.ia_number, o.remedial_flag]),
+    [
+      ['IA9801', 'REMEDIAL_CLASS'],
+      ['IA9804', 'REMEDIAL_CLASS'],
+      ['IA9805', 'RETEST_REQUIRED'],
+    ]
+  );
+  assert.deepStrictEqual(
+    r40.wf7AllRowsCheck.non_eligible_outcomes.map((o) => [o.ia_number, o.outcome, o.action_type]),
+    [
+      ['IA9802', 'SKIPPED_NONE', 'NONE'],
+      ['IA9803', 'SKIPPED_NONE', 'NONE'],
+    ]
+  );
+
+  // 2. Threshold 50% (boundary: 49.99 -> REMEDIAL_CLASS, 50 -> NONE)
+  const r50 = runWf4AndWf7Check({
+    thresholdPct: 50,
+    testId: 'SUN-ALIGN-50',
+    records: [
+      { ia_number: 'IA9801', marks_obtained: 49.99 },
+      { ia_number: 'IA9802', marks_obtained: 50 },
+      { ia_number: 'IA9803', is_absent: true },
+    ],
+  });
+  assert.deepStrictEqual(
+    r50.wf4Rows.map((r) => [r.ia_number, r.remedial_flag, r.policy_threshold]),
+    [
+      ['IA9801', 'REMEDIAL_CLASS', 50],
+      ['IA9802', 'NONE', 50],
+      ['IA9803', 'RETEST_REQUIRED', 50],
+    ]
+  );
+  assert.deepStrictEqual(
+    r50.wf7AllRowsCheck.eligible_items.map((o) => [o.ia_number, o.remedial_flag]),
+    [
+      ['IA9801', 'REMEDIAL_CLASS'],
+      ['IA9803', 'RETEST_REQUIRED'],
+    ]
+  );
+  assert.deepStrictEqual(
+    r50.wf7AllRowsCheck.non_eligible_outcomes.map((o) => [o.ia_number, o.outcome, o.action_type]),
+    [['IA9802', 'SKIPPED_NONE', 'NONE']]
+  );
+
+  // 3. Threshold 60% (boundary: 55 & 59.99 -> REMEDIAL_CLASS, 60 -> NONE; numeric string threshold '60' also valid)
+  const r60 = runWf4AndWf7Check({
+    thresholdPct: '60',
+    testId: 'SUN-ALIGN-60',
+    records: [
+      { ia_number: 'IA9801', marks_obtained: 55 },
+      { ia_number: 'IA9802', marks_obtained: 59.99 },
+      { ia_number: 'IA9803', marks_obtained: 60 },
+      { ia_number: 'IA9804', marks_obtained: 0 },
+      { ia_number: 'IA9805', marks_obtained: 'A' },
+    ],
+  });
+  assert.deepStrictEqual(
+    r60.wf4Rows.map((r) => [r.ia_number, r.remedial_flag, r.policy_threshold]),
+    [
+      ['IA9801', 'REMEDIAL_CLASS', 60],
+      ['IA9802', 'REMEDIAL_CLASS', 60],
+      ['IA9803', 'NONE', 60],
+      ['IA9804', 'REMEDIAL_CLASS', 60],
+      ['IA9805', 'RETEST_REQUIRED', 60],
+    ]
+  );
+  assert.strictEqual(r60.wf7FromWf4Handoff.eligible_items.length, 4);
+  assert.deepStrictEqual(r60.wf7FromWf4Handoff.non_eligible_outcomes, []);
+  assert.deepStrictEqual(
+    r60.wf7AllRowsCheck.eligible_items.map((o) => [o.ia_number, o.remedial_flag]),
+    [
+      ['IA9801', 'REMEDIAL_CLASS'],
+      ['IA9802', 'REMEDIAL_CLASS'],
+      ['IA9804', 'REMEDIAL_CLASS'],
+      ['IA9805', 'RETEST_REQUIRED'],
+    ]
+  );
+  assert.deepStrictEqual(
+    r60.wf7AllRowsCheck.non_eligible_outcomes.map((o) => [o.ia_number, o.outcome, o.action_type]),
+    [['IA9803', 'SKIPPED_NONE', 'NONE']]
+  );
+
+  // Cross-check: WF7 catches mismatched classification if threshold differs (e.g. WF4 ran @60% -> score 55 REMEDIAL_CLASS, WF7 configured @40%)
+  const rMismatch = runWf4AndWf7Check({
+    thresholdPct: 60,
+    wf7OverrideThreshold: 40,
+    testId: 'SUN-ALIGN-MISMATCH',
+    records: [{ ia_number: 'IA9801', marks_obtained: 55 }],
+  });
+  assert.strictEqual(rMismatch.wf7FromWf4Handoff.eligible_items.length, 0);
+  assert.strictEqual(rMismatch.wf7FromWf4Handoff.non_eligible_outcomes[0].outcome, 'VALIDATION_ERROR');
+  assert.ok(rMismatch.wf7FromWf4Handoff.non_eligible_outcomes[0].error.includes('40%'));
+
+  // 4. Fail-safe policy behavior: missing, DB-errored, or invalid/out-of-range exam_policy MUST fail with HTTP 500 and ZERO DB/sheet/WF5/WF7 writes (never assume 50%)
+  const runWf4ComputeWithPolicy = (policyRow) => {
+    const state = {
+      'Verify Webhook Secret': [{
+        _authorized: true,
+        headers: { 'x-webhook-secret': 'wf4-secret' },
+        body: {
+          test_id: 'SUN-POL-FAIL',
+          exam_date: '2026-09-27',
+          class: '10',
+          board: 'CBSE',
+          subject: 'Physics',
+          max_marks: 100,
+          records: [
+            { ia_number: 'IA9701', marks_obtained: 45 },
+            { ia_number: 'IA9702', marks_obtained: 85 },
+          ],
+        },
+      }],
+    };
+    return compileNodeFn(wf4ById['wf4-compute'])(
+      { first: () => ({ json: policyRow }), all: () => [{ json: policyRow }] },
+      { PHASE2_WEBHOOK_SECRET: 'wf4-secret' },
+      (name) => {
+        const list = (state[name] || []).map((json) => ({ json }));
+        return { first: () => list[0], all: () => list, item: list[0] };
+      }
+    );
+  };
+
+  for (const badPolicyRow of [
+    { policy_configured: false, raw_exam_policy: null },
+    { error: { message: 'ECONNREFUSED postgres://admin:supersecret@db:5432/phase2' } },
+    { policy_configured: true, raw_exam_policy: null },
+    { policy_configured: true, raw_exam_policy: 'not-json' },
+    { policy_configured: true, raw_exam_policy: {} },
+    { policy_configured: true, raw_exam_policy: { remedial_threshold_pct: null } },
+    { policy_configured: true, raw_exam_policy: { remedial_threshold_pct: '' } },
+    { policy_configured: true, raw_exam_policy: { remedial_threshold_pct: 'abc' } },
+    { policy_configured: true, raw_exam_policy: { remedial_threshold_pct: 0 } },
+    { policy_configured: true, raw_exam_policy: { remedial_threshold_pct: -10 } },
+    { policy_configured: true, raw_exam_policy: { remedial_threshold_pct: 100.01 } },
+    { policy_configured: true, raw_exam_policy: { remedial_threshold_pct: true } },
+    { policy_configured: true, raw_exam_policy: { remedial_threshold_pct: [] } },
+  ]) {
+    const out = runWf4ComputeWithPolicy(badPolicyRow);
+    assert.strictEqual(out.length, 1);
+    assert.strictEqual(out[0].json._request_valid, false);
+    assert.strictEqual(out[0].json._http_status, 500);
+    assert.strictEqual(out[0].json.body.status, 'policy_configuration_error');
+    assert.ok(!JSON.stringify(out[0].json).includes('supersecret'), 'Policy errors must not leak credentials');
+  }
 });
 
 // WF5 PDF Scorecard Generation (Multi-Student, Binary Reassociation, Postgres RETURNING + Binary Retention, Error Isolation, Sanitization, WF6 Handoff)
@@ -6542,7 +6920,7 @@ runTest('WF7 re-test and remedial management enforces eligibility rules, idempot
 });
 
 // Stage 1 Regressions: IF v2.2 condition schemas, WF8 & core sanitization, and Post-Import Binding docs
-runTest('All 32 IF nodes across WF1-WF7 use n8n IfV2 (typeVersion 2.2) parameter schema without legacy conditions.boolean', () => {
+runTest('All 33 IF nodes across WF1-WF7 use n8n IfV2 (typeVersion 2.2) parameter schema without legacy conditions.boolean', () => {
   const wfFiles = [
     'wf1_attendance_submission.json',
     'wf2_absentee_whatsapp_notifications.json',
@@ -6585,7 +6963,7 @@ runTest('All 32 IF nodes across WF1-WF7 use n8n IfV2 (typeVersion 2.2) parameter
       );
     }
   }
-  assert.strictEqual(totalIfNodes, 32, 'Expected 32 IF nodes across WF1-WF7');
+  assert.strictEqual(totalIfNodes, 33, 'Expected 33 IF nodes across WF1-WF7');
 });
 
 runTest('phase2_core.sanitizeTextAndContext redacts quoted/hyphenated secrets & Bearer/Basic auth while preserving ISO dates and IDs', () => {
