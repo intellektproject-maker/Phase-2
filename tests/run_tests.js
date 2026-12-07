@@ -5220,7 +5220,7 @@ runTest('WF5 PDF scorecard generation processes multi-student batches, reassocia
     ],
     dbExamRows: db1,
   });
-  assert.strictEqual(res1.gotenbergCalls.length, 1);
+  assert.strictEqual(res1.gotenbergCalls.length, 1, `WF5 diagnostic: gotenberg=${res1.gotenbergCalls.length}, rendered=${res1.renderedHtmls.length}, dbUpdates=${res1.dbUpdateCalls.length}, wf6=${res1.wf6Calls.length}, outcomes=${JSON.stringify(res1.outcomes)}`);
   assert.strictEqual(res1.dbUpdateCalls.length, 1);
   assert.strictEqual(db1[0].pdf_generated, true);
   assert.strictEqual(res1.wf6Calls.length, 1);
